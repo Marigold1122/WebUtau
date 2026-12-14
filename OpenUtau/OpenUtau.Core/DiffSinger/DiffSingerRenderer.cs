@@ -126,10 +126,9 @@ namespace OpenUtau.Core.DiffSinger {
         float[] InvokeDiffsinger(RenderPhrase phrase, double depth, int steps, CancellationTokenSource cancellation) {
             var singer = phrase.singer as DiffSingerSinger;
             //Check if dsconfig.yaml is correct
-            if(String.IsNullOrEmpty(singer.dsConfig.vocoder) ||
-                String.IsNullOrEmpty(singer.dsConfig.acoustic) ||
+            if(String.IsNullOrEmpty(singer.dsConfig.acoustic) ||
                 String.IsNullOrEmpty(singer.dsConfig.phonemes)){
-                throw new Exception("Invalid dsconfig.yaml. Please ensure that dsconfig.yaml contains keys \"vocoder\", \"acoustic\" and \"phonemes\".");
+                throw new Exception("dsconfig.yaml 缺少 acoustic 或 phonemes 配置。");
             }
 
             var vocoder = singer.getVocoder();

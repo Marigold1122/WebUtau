@@ -2,6 +2,8 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using System.Linq;
+using OpenUtau.Api;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using Newtonsoft.Json;
 using OpenUtau.Core.Render;
@@ -14,6 +16,76 @@ namespace OpenUtau.Core.DiffSinger {
         public const string VoiceColorHeader = "cl";
         public const int headFrames = 8;
         public const int tailFrames = 8;
+
+        public static string ResolvePath(string rootPath, string relativePath) =>
+            Path.GetFullPath(Path.Combine(rootPath, relativePath.Replace('\\', '/')));
+
+        internal static string AcousticRoot(string location) =>
+            !File.Exists(Path.Combine(location, "dsconfig.yaml")) &&
+            File.Exists(Path.Combine(location, "dsmain", "dsconfig.yaml"))
+                ? Path.Combine(location, "dsmain") : location;
+
+        public static string[] GetDictionarySearchDirs(string rootPath, string? singerLocation = null,
+                string? phonemesRelativePath = null) {
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+            var dirs = new List<string> { root };
+            if (string.IsNullOrEmpty(singerLocation) &&
+                    Path.GetFileName(root).ToLowerInvariant() is "dsdur" or "dspitch" or "dsvariance" or "dsmain") {
+                singerLocation = Path.GetDirectoryName(root);
+            }
+            if (!string.IsNullOrEmpty(singerLocation)) {
+                dirs.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(singerLocation)));
+            }
+            if (!string.IsNullOrEmpty(phonemesRelativePath)) {
+                dirs.Add(Path.GetDirectoryName(ResolvePath(root, phonemesRelativePath)));
+            }
+            return dirs.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();
+        }
+
+        public static string? FindDictionaryPath(IEnumerable<string> searchDirs, IEnumerable<string> dictionaryNames) {
+            foreach (var name in dictionaryNames) {
+                foreach (var dir in searchDirs) {
+                    var path = ResolvePath(dir, name);
+                    if (File.Exists(path)) return path;
+                }
+            }
+            return null;
+        }
+
+        internal static IEnumerable<string> LanguageDictionaries(IEnumerable<string> dirs) =>
+            dirs.Where(Directory.Exists).SelectMany(dir =>
+                Directory.EnumerateFiles(dir, "dsdict-*.yaml").OrderBy(path => path, StringComparer.Ordinal));
+
+        public static IG2p LoadSymbolTypeG2p(string rootPath, string? singerLocation = null,
+                string? phonemesRelativePath = null) {
+            var dirs = GetDictionarySearchDirs(rootPath, singerLocation, phonemesRelativePath);
+            var path = FindDictionaryPath(dirs, new[] { "dsdict.yaml" });
+            var files = path == null ? LanguageDictionaries(dirs).ToArray() : new[] { path };
+            if (files.Length == 0) {
+                throw new FileNotFoundException($"未找到 dsdict.yaml 或 dsdict-*.yaml，已搜索 {string.Join(", ", dirs)}");
+            }
+            var builder = G2pDictionary.NewBuilder();
+            foreach (var file in files) {
+                builder.Load(File.ReadAllText(file));
+            }
+            return builder.AddSymbol("SP", true).AddSymbol("AP", true).Build();
+        }
+
+        public static long[] ComputeWordDurationsFromPhonemeDurations(IReadOnlyList<int> phDur, IReadOnlyList<long> wordDiv) {
+            var durations = new long[wordDiv.Count];
+            int offset = 0;
+            for (int i = 0; i < wordDiv.Count; i++) {
+                if (wordDiv[i] < 0 || wordDiv[i] > phDur.Count - offset) {
+                    throw new ArgumentException("分组大小超出音素范围", nameof(wordDiv));
+                }
+                for (int j = 0; j < wordDiv[i]; j++) {
+                    durations[i] += phDur[offset++];
+                }
+                durations[i] = Math.Max(0, durations[i]);
+            }
+            if (offset != phDur.Count) throw new ArgumentException("分组未覆盖全部音素", nameof(wordDiv));
+            return durations;
+        }
 
         public static float GetHeadMs(RenderPhrase phrase) {
             var singer = phrase.singer as DiffSingerSinger;

@@ -43,34 +43,23 @@ namespace OpenUtau.Core.DiffSinger
         }
 
         protected override IG2p LoadG2p(string rootPath, bool useLangId = false) {
-            //Each phonemizer has a delicated dictionary name, such as dsdict-en.yaml, dsdict-ru.yaml.
-            //If this dictionary exists, load it.
-            //If not, load dsdict.yaml.
-            var dictionaryNames = new string[] {GetDictionaryName(), "dsdict.yaml"};
             var g2ps = new List<IG2p>();
-
-            // Load dictionary from singer folder.
-            G2pDictionary.Builder g2pBuilder = new G2pDictionary.Builder();
+            var g2pBuilder = G2pDictionary.NewBuilder();
             var replacements = new Dictionary<string,string>();
-            foreach(var dictionaryName in dictionaryNames){
-                string dictionaryPath = Path.Combine(rootPath, dictionaryName);
-                if (File.Exists(dictionaryPath)) {
-                    try {
-                        string dictText = File.ReadAllText(dictionaryPath);
-                        var dictData = Yaml.DefaultDeserializer.Deserialize<DiffSingerG2pDictionaryData>(dictText);
-                        g2pBuilder.Load(dictData);
-                        replacements = dictData.replacementsDict();
-                        // Collect all symbols from the dictionary and add them to phonemeSymbols
-                        if (dictData.symbols != null) {
-                            foreach (var symbol in dictData.symbols) {
-                                phonemeSymbols[symbol.symbol.Trim()] = true;
-                            }
-                        }
-                        Log.Error("Loaded symbols: " + string.Join(", ", phonemeSymbols.Keys));
-                    } catch (Exception e) {
-                        Log.Error(e, $"Failed to load {dictionaryPath}");
+            foreach (var dictionaryPath in DictionaryPaths(rootPath)) {
+                try {
+                    var dictData = Yaml.DefaultDeserializer.Deserialize<DiffSingerG2pDictionaryData>(File.ReadAllText(dictionaryPath));
+                    g2pBuilder.Load(dictData);
+                    foreach (var pair in dictData.replacementsDict()) {
+                        replacements[pair.Key] = pair.Value;
                     }
-                    break;
+                    if (dictData.symbols != null) {
+                        foreach (var symbol in dictData.symbols) {
+                            phonemeSymbols[symbol.symbol.Trim()] = true;
+                        }
+                    }
+                } catch (Exception e) {
+                    Log.Error(e, $"加载词典失败 {dictionaryPath}");
                 }
             }
             //SP and AP should always be vowel

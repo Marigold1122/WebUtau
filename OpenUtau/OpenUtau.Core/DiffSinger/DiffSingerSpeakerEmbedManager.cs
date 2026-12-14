@@ -22,9 +22,9 @@ namespace OpenUtau.Core.DiffSinger
             this.rootPath = rootPath;
         }
         public NDArray loadSpeakerEmbed(string speaker) {
-            string path = Path.Join(rootPath, speaker + ".emb");
+            string path = DiffSingerUtils.ResolvePath(rootPath, speaker + ".emb");
             if(File.Exists(path)) {
-                var reader = new BinaryReader(File.OpenRead(path));
+                using var reader = new BinaryReader(File.OpenRead(path));
                 return np.array<float>(Enumerable.Range(0, dsConfig.hiddenSize)
                     .Select(i => reader.ReadSingle()));
             } else {
@@ -58,11 +58,39 @@ namespace OpenUtau.Core.DiffSinger
         }
 
         public int getSpeakerIndexBySuffix(string suffix){
+            if (dsConfig.speakers == null || dsConfig.speakers.Count == 0) return 0;
             var speakerIndex = dsConfig.speakers.IndexOf(suffix);
-            if(speakerIndex == -1){
-                speakerIndex = 0;
+            if (speakerIndex >= 0) return speakerIndex;
+            if (string.IsNullOrEmpty(suffix)) return 0;
+
+            static string NormalizeSpeakerPath(string name) {
+                var normalized = name.Replace('\\', '/').Trim();
+                while (normalized.StartsWith("./", StringComparison.Ordinal)) {
+                    normalized = normalized[2..];
+                }
+                return normalized.EndsWith(".emb", StringComparison.OrdinalIgnoreCase)
+                    ? normalized[..^4] : normalized;
             }
-            return speakerIndex;
+
+            static string Basename(string name) {
+                var normalized = NormalizeSpeakerPath(name);
+                var slash = normalized.LastIndexOf('/');
+                return slash >= 0 ? normalized[(slash + 1)..] : normalized;
+            }
+
+            var targetPath = NormalizeSpeakerPath(suffix);
+            speakerIndex = dsConfig.speakers.FindIndex(s => NormalizeSpeakerPath(s) == targetPath);
+            if (speakerIndex >= 0) return speakerIndex;
+            speakerIndex = dsConfig.speakers.FindIndex(s =>
+                string.Equals(NormalizeSpeakerPath(s), targetPath, StringComparison.OrdinalIgnoreCase));
+            if (speakerIndex >= 0) return speakerIndex;
+
+            var target = Basename(suffix);
+            speakerIndex = dsConfig.speakers.FindIndex(s => Basename(s) == target);
+            if (speakerIndex < 0) {
+                speakerIndex = dsConfig.speakers.FindIndex(s => string.Equals(Basename(s), target, StringComparison.OrdinalIgnoreCase));
+            }
+            return Math.Max(0, speakerIndex);
         }
 
         //used by phonemizer (duration model)

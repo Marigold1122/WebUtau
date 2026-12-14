@@ -360,7 +360,7 @@ public partial class SynthesisService : IHostedService {
         try {
             var config = Yaml.DefaultDeserializer.Deserialize<OpenUtau.Core.DiffSinger.DsVocoderConfig>(
                 File.ReadAllText(yamlPath, Encoding.UTF8));
-            var modelPath = Path.Combine(dir, config.model);
+            var modelPath = OpenUtau.Core.DiffSinger.DiffSingerUtils.ResolvePath(dir, config.model);
             return File.Exists(modelPath);
         } catch {
             return false;
@@ -370,21 +370,29 @@ public partial class SynthesisService : IHostedService {
     /// <summary>
     /// 按优先级搜索种子：配置/默认 seed 目录 -> 声库内的 dsvocoder。
     /// </summary>
-    private string? FindPcNsfHifiganSeed() {
+    internal string? FindPcNsfHifiganSeed() {
         if (IsValidVocoderDir(_pcNsfHifiganSeedDir)) {
             return _pcNsfHifiganSeedDir;
         }
 
         // 声库内置的 dsvocoder 兜底：yousa 等 DiffSinger 声库自带 pc_nsf 兼容 vocoder，
         // Classic 音源可以借用（音色不完全匹配但能跑）。只取第一个有效的。
-        if (Directory.Exists(_voicebanksDir)) {
-            foreach (var singerDir in Directory.EnumerateDirectories(_voicebanksDir)) {
-                var candidate = Path.Combine(singerDir, "dsvocoder");
-                if (IsValidVocoderDir(candidate)) {
-                    Log.Warning("pc-nsf-hifigan seed not found; falling back to voicebank-bundled dsvocoder at {Path}. "
-                        + "Quality may differ from the official pc-nsf-hifigan.", candidate);
-                    return candidate;
+        if (!Directory.Exists(_voicebanksDir)) return null;
+        var options = new EnumerationOptions {
+            IgnoreInaccessible = true,
+            AttributesToSkip = FileAttributes.Hidden | FileAttributes.ReparsePoint
+        };
+        var pending = new Stack<string>();
+        pending.Push(_voicebanksDir);
+        while (pending.TryPop(out var parent)) {
+            foreach (var dir in Directory.EnumerateDirectories(parent, "*", options)) {
+                var name = Path.GetFileName(dir);
+                if (VoicebankService.IsIgnoredEntry(name)) continue;
+                if (name.Equals("dsvocoder", StringComparison.OrdinalIgnoreCase) && IsValidVocoderDir(dir)) {
+                    Log.Warning("未找到 pc-nsf-hifigan，使用声库内置声码器 {Path}，音质可能有所不同。", dir);
+                    return dir;
                 }
+                pending.Push(dir);
             }
         }
 

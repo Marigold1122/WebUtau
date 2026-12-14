@@ -153,7 +153,7 @@ namespace OpenUtau.Classic {
                             }
                             var config = Yaml.DefaultDeserializer.Deserialize<Core.DiffSinger.DsVocoderConfig>(
                                 File.ReadAllText(configPath, System.Text.Encoding.UTF8));
-                            vocoderBytes = File.ReadAllBytes(Path.Combine(vocoderPath, config.model));
+                            vocoderBytes = File.ReadAllBytes(Core.DiffSinger.DiffSingerUtils.ResolvePath(vocoderPath, config.model));
                         }
                         var vocoderSession = Onnx.getInferenceSession(vocoderBytes!, false);
                         var vocoderInputs = new List<NamedOnnxValue> {

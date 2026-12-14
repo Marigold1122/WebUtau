@@ -130,12 +130,7 @@ namespace OpenUtau.Core.DiffSinger {
             var singerSymbols = new Dictionary<string, bool>(StringComparer.Ordinal);
             var singerGlides = new HashSet<string>(StringComparer.Ordinal);
 
-            foreach (var dictionaryName in new[] { GetDictionaryName(), "dsdict.yaml" }) {
-                var dictionaryPath = Path.Combine(rootPath, dictionaryName);
-                if (!File.Exists(dictionaryPath)) {
-                    continue;
-                }
-
+            foreach (var dictionaryPath in DictionaryPaths(rootPath)) {
                 try {
                     var dictData = Yaml.DefaultDeserializer.Deserialize<G2pDictionaryData>(File.ReadAllText(dictionaryPath));
                     var builder = G2pDictionary.NewBuilder();
@@ -154,7 +149,6 @@ namespace OpenUtau.Core.DiffSinger {
                     }
                     singerSymbols["SP"] = true;
                     singerSymbols["AP"] = true;
-                    break;
                 } catch {
                     continue;
                 }
@@ -226,7 +220,7 @@ namespace OpenUtau.Core.DiffSinger {
                     return new HashSet<string>(StringComparer.Ordinal);
                 }
 
-                var phonemesPath = Path.GetFullPath(Path.Combine(rootPath, config.phonemes));
+                var phonemesPath = DiffSingerUtils.ResolvePath(rootPath, config.phonemes);
                 if (!File.Exists(phonemesPath)) {
                     return new HashSet<string>(StringComparer.Ordinal);
                 }

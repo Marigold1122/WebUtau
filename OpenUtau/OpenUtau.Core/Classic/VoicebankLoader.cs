@@ -98,7 +98,7 @@ namespace OpenUtau.Classic {
                 var dsconfigFile = Path.Combine(dir, kDsconfigYaml);
                 if (File.Exists(enuconfigFile)) {
                     voicebank.SingerType = USingerType.Enunu;
-                } else if (File.Exists(dsconfigFile)) {
+                } else if (File.Exists(dsconfigFile) || File.Exists(Path.Combine(dir, "dsmain", kDsconfigYaml))) {
                     voicebank.SingerType = USingerType.DiffSinger;
                 } else if (voicebank.SingerType != USingerType.Enunu) {
                     voicebank.SingerType = USingerType.Classic;

@@ -44,6 +44,7 @@ namespace OpenUtau.Core.DiffSinger {
         public List<string> phonemes = new List<string>();
         Dictionary<string, int> phonemeTokens;
         public Dictionary<string, int> languageIds = new Dictionary<string, int>();
+        readonly string acousticRootPath;
         public DsConfig dsConfig;
         public ulong acousticHash;
         public InferenceSession acousticSession = null;
@@ -82,7 +83,8 @@ namespace OpenUtau.Core.DiffSinger {
                 .Select(subbank => new USubbank(subbank)));
 
             //Load diffsinger config of a voicebank
-            string configPath = Path.Combine(Location, "dsconfig.yaml");
+            acousticRootPath = DiffSingerUtils.AcousticRoot(Location);
+            string configPath = DiffSingerUtils.ResolvePath(acousticRootPath, "dsconfig.yaml");
             if(configPath != null && File.Exists(configPath)){
                 try {
                     dsConfig = Core.Yaml.DefaultDeserializer.Deserialize<DsConfig>(
@@ -97,7 +99,7 @@ namespace OpenUtau.Core.DiffSinger {
             }
 
             //Load phoneme list
-            string phonemesPath = Path.Combine(Location, dsConfig.phonemes);
+            string phonemesPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.phonemes);
             if(phonemesPath != null && File.Exists(phonemesPath)){
                 try {
                     phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
@@ -114,7 +116,7 @@ namespace OpenUtau.Core.DiffSinger {
                 if(dsConfig.languages == null){
                     Log.Error("\"languages\" field is not specified in dsconfig.yaml");
                 } else {
-                var langIdPath = Path.Join(Location, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.languages);
                     try {
                         languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                     } catch (Exception e) {
@@ -168,7 +170,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (acousticSession is not null) return acousticSession;
             lock (lazyInitLock) {
                 if (acousticSession is null) {
-                    var acousticPath = Path.Combine(Location, dsConfig.acoustic);
+                    var acousticPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.acoustic);
                     var acousticBytes = File.ReadAllBytes(acousticPath);
                     acousticHash = XXH64.DigestOf(acousticBytes);
                     acousticSession = Onnx.getInferenceSession(acousticBytes);
@@ -181,11 +183,15 @@ namespace OpenUtau.Core.DiffSinger {
             if (vocoder is not null) return vocoder;
             lock (lazyInitLock) {
                 if (vocoder is null) {
-                    if (File.Exists(Path.Join(Location, "dsvocoder", "vocoder.yaml"))) {
-                        vocoder = new DsVocoder(Path.Join(Location, "dsvocoder"));
-                    } else {
-                        vocoder = new DsVocoder(dsConfig.vocoder);
+                    var roots = new[] { Location, acousticRootPath }.Distinct();
+                    var names = new[] { "dsvocoder", dsConfig.vocoder };
+                    var directory = names.Where(name => !string.IsNullOrEmpty(name))
+                        .SelectMany(name => roots.Select(root => DiffSingerUtils.ResolvePath(root, name)))
+                        .FirstOrDefault(dir => File.Exists(Path.Combine(dir, "vocoder.yaml")));
+                    if (directory == null && string.IsNullOrEmpty(dsConfig.vocoder)) {
+                        throw new FileNotFoundException($"声库 {Location} 未提供内置声码器，也未配置 vocoder");
                     }
+                    vocoder = new DsVocoder(directory ?? dsConfig.vocoder);
                 }
                 return vocoder;
             }
@@ -195,7 +201,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (pitchPredictor is not null) return pitchPredictor;
             lock (lazyInitLock) {
                 if (pitchPredictor is null && HasPitchPredictor) {
-                    pitchPredictor = new DsPitch(Path.Join(Location, "dspitch"));
+                    pitchPredictor = new DsPitch(Path.Join(Location, "dspitch"), Location);
                 }
                 return pitchPredictor;
             }
@@ -205,7 +211,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (speakerEmbedManager is not null) return speakerEmbedManager;
             lock (lazyInitLock) {
                 if (speakerEmbedManager is null) {
-                    speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, Location);
+                    speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, acousticRootPath);
                 }
                 return speakerEmbedManager;
             }
@@ -215,7 +221,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (variancePredictor is not null) return variancePredictor;
             lock (lazyInitLock) {
                 if (variancePredictor is null && HasVariancePredictor) {
-                    variancePredictor = new DsVariance(Path.Join(Location, "dsvariance"));
+                    variancePredictor = new DsVariance(Path.Join(Location, "dsvariance"), Location);
                 }
                 return variancePredictor;
             }
@@ -224,7 +230,7 @@ namespace OpenUtau.Core.DiffSinger {
         public int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by acoustic model. Please check {Path.Combine(Location, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by acoustic model. Please check {DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.phonemes)}");
             }
             return token;
         }

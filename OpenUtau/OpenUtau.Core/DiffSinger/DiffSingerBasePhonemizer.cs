@@ -19,6 +19,7 @@ namespace OpenUtau.Core.DiffSinger
         DsConfig dsConfig;
         Dictionary<string, int>languageIds = new Dictionary<string, int>();
         string rootPath;
+        string? singerLocation;
         float frameMs;
         ulong linguisticHash;
         ulong durationHash;
@@ -56,13 +57,15 @@ namespace OpenUtau.Core.DiffSinger
                 Log.Error("Singer location is null");
                 return false;
             }
+            singerLocation = singer.Location;
+            speakerEmbedManager = null;
             if (File.Exists(Path.Join(singer.Location, "dsdur", "dsconfig.yaml"))) {
                 rootPath = Path.Combine(singer.Location, "dsdur");
             } else {
-                rootPath = singer.Location;
+                rootPath = DiffSingerUtils.AcousticRoot(singer.Location);
             }
             //Load Config
-            var configPath = Path.Join(rootPath, "dsconfig.yaml");
+            var configPath = DiffSingerUtils.ResolvePath(rootPath, "dsconfig.yaml");
             try {
                 var configTxt = File.ReadAllText(configPath);
                 dsConfig = Yaml.DefaultDeserializer.Deserialize<DsConfig>(configTxt);
@@ -76,7 +79,7 @@ namespace OpenUtau.Core.DiffSinger
                     Log.Error("\"languages\" field is not specified in dsconfig.yaml");
                     return false;
                 }
-                var langIdPath = Path.Join(rootPath, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.languages);
                 try {
                     languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                 } catch (Exception e) {
@@ -88,10 +91,23 @@ namespace OpenUtau.Core.DiffSinger
             //Load g2p
             g2p = LoadG2p(rootPath, dsConfig.use_lang_id);
             //Load phonemes list
-            string phonemesPath = Path.Combine(rootPath, dsConfig.phonemes);
-            phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
+            if (string.IsNullOrWhiteSpace(dsConfig.phonemes)) {
+                Log.Error("\"phonemes\" field is not specified in dsconfig.yaml");
+                return false;
+            }
+            string phonemesPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes);
+            try {
+                phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
+            } catch (Exception e) {
+                Log.Error(e, $"failed to load phonemes from {phonemesPath}");
+                return false;
+            }
             //Load models
-            var linguisticModelPath = Path.Join(rootPath, dsConfig.linguistic);
+            if (string.IsNullOrWhiteSpace(dsConfig.linguistic)) {
+                Log.Error("\"linguistic\" field is not specified in dsconfig.yaml");
+                return false;
+            }
+            var linguisticModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.linguistic);
             try {
                 var linguisticModelBytes = File.ReadAllBytes(linguisticModelPath);
                 linguisticHash = XXH64.DigestOf(linguisticModelBytes);
@@ -100,7 +116,11 @@ namespace OpenUtau.Core.DiffSinger
                 Log.Error(e, $"failed to load linguistic model from {linguisticModelPath}");
                 return false;
             }
-            var durationModelPath = Path.Join(rootPath, dsConfig.dur);
+            if (string.IsNullOrWhiteSpace(dsConfig.dur)) {
+                Log.Error("\"dur\" field is not specified in dsconfig.yaml");
+                return false;
+            }
+            var durationModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.dur);
             try {
                 var durationModelBytes = File.ReadAllBytes(durationModelPath);
                 durationHash = XXH64.DigestOf(durationModelBytes);
@@ -112,30 +132,27 @@ namespace OpenUtau.Core.DiffSinger
             return true;
         }
 
+        protected string? FindDictionaryPath(string rootPath, string? specificDictionaryName = null) {
+            var dirs = DiffSingerUtils.GetDictionarySearchDirs(rootPath, singerLocation, dsConfig?.phonemes);
+            var names = specificDictionaryName == null ? new[] { "dsdict.yaml" } : new[] { specificDictionaryName, "dsdict.yaml" };
+            return DiffSingerUtils.FindDictionaryPath(dirs, names);
+        }
+
+        protected IEnumerable<string> DictionaryPaths(string rootPath) {
+            var path = FindDictionaryPath(rootPath, GetDictionaryName());
+            return path != null ? new[] { path } : Array.Empty<string>();
+        }
+
         protected virtual IG2p LoadG2p(string rootPath, bool useLangId = false) {
-            //Each phonemizer has a delicated dictionary name, such as dsdict-en.yaml, dsdict-ru.yaml.
-            //If this dictionary exists, load it.
-            //If not, load dsdict.yaml.
-            var g2ps = new List<IG2p>();
-            var dictionaryNames = new string[] {GetDictionaryName(), "dsdict.yaml"};
-            // Load dictionary from singer folder.
-            G2pDictionary.Builder g2pBuilder = new G2pDictionary.Builder();
-            foreach(var dictionaryName in dictionaryNames){
-                string dictionaryPath = Path.Combine(rootPath, dictionaryName);
-                if (File.Exists(dictionaryPath)) {
-                    try {
-                        g2pBuilder.Load(File.ReadAllText(dictionaryPath)).Build();
-                    } catch (Exception e) {
-                        Log.Error(e, $"Failed to load {dictionaryPath}");
-                    }
-                    break;
+            var builder = G2pDictionary.NewBuilder();
+            foreach (var path in DictionaryPaths(rootPath)) {
+                try {
+                    builder.Load(File.ReadAllText(path));
+                } catch (Exception e) {
+                    Log.Error(e, $"加载词典失败 {path}");
                 }
             }
-            //SP and AP should always be vowel
-            g2pBuilder.AddSymbol("SP", true);
-            g2pBuilder.AddSymbol("AP", true);
-            g2ps.Add(g2pBuilder.Build());
-            return new G2pFallbacks(g2ps.ToArray());
+            return builder.AddSymbol("SP", true).AddSymbol("AP", true).Build();
         }
 
         //Check if the phoneme is supported. If unsupported, return an empty string.
@@ -289,7 +306,7 @@ namespace OpenUtau.Core.DiffSinger
         int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by timing model. Please check {Path.Combine(rootPath, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by timing model. Please check {DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes)}");
             }
             return token;
         }
@@ -390,6 +407,11 @@ namespace OpenUtau.Core.DiffSinger
                 var spkEmbedTensor = speakerEmbedManager.PhraseSpeakerEmbedByPhone(speakersByPhone);
                 durationInputs.Add(NamedOnnxValue.CreateFromTensor("spk_embed", spkEmbedTensor));
             }
+            bool feedWordInputs = string.Equals(dsConfig.dur_type, "rel", StringComparison.OrdinalIgnoreCase) ||
+                (string.IsNullOrEmpty(dsConfig.dur_type) && durationModel.InputMetadata.ContainsKey("word_div"));
+            if (feedWordInputs) {
+                durationInputs.AddRange(linguisticInputs.Where(input => input.Name is "word_div" or "word_dur"));
+            }
             Onnx.VerifyInputNames(durationModel, durationInputs);
             var durationOutputs = durationModel.Run(durationInputs).Cast<NamedOnnxValue>().ToList();
             List<double> durationFrames = durationOutputs.First().AsTensor<float>().Select(x=>(double)x).ToList();
@@ -412,7 +434,13 @@ namespace OpenUtau.Core.DiffSinger
                 var currAlignPoint = pair.Item1;
                 var nextAlignPoint = pair.Item2;
                 alignGroup = durationFrames.GetRange(currAlignPoint.Item1, nextAlignPoint.Item1 - currAlignPoint.Item1);
-                double ratio = (nextAlignPoint.Item2 - currAlignPoint.Item2) / alignGroup.Sum();
+                if (alignGroup.Count == 0) continue;
+                double sum = alignGroup.Sum();
+                if (sum <= 1e-6) {
+                    alignGroup = Enumerable.Repeat(1.0, alignGroup.Count).ToList();
+                    sum = alignGroup.Count;
+                }
+                double ratio = (nextAlignPoint.Item2 - currAlignPoint.Item2) / sum;
                 positions.AddRange(stretch(alignGroup, ratio, nextAlignPoint.Item2));
             }
 

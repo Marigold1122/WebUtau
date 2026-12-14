@@ -28,11 +28,11 @@ namespace OpenUtau.Core.DiffSinger
         DiffSingerSpeakerEmbedManager speakerEmbedManager;
         const string PEXP = DiffSingerUtils.PEXP;
 
-        public DsPitch(string rootPath)
+        public DsPitch(string rootPath, string? singerLocation = null)
         {
             this.rootPath = rootPath;
             dsConfig = Core.Yaml.DefaultDeserializer.Deserialize<DsConfig>(
-                File.ReadAllText(Path.Combine(rootPath, "dsconfig.yaml"),
+                File.ReadAllText(DiffSingerUtils.ResolvePath(rootPath, "dsconfig.yaml"),
                     System.Text.Encoding.UTF8));
             if(dsConfig.pitch == null){
                 throw new Exception("This voicebank doesn't contain a pitch model");
@@ -42,7 +42,7 @@ namespace OpenUtau.Core.DiffSinger
                 if(dsConfig.languages == null) {
                     throw new Exception("\"languages\" field is not specified in dsconfig.yaml");
                 }
-                var langIdPath = Path.Join(rootPath, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.languages);
                 try {
                     languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                 } catch (Exception e) {
@@ -54,37 +54,27 @@ namespace OpenUtau.Core.DiffSinger
             if (dsConfig.phonemes == null) {
                 throw new Exception("Configuration key \"phonemes\" is null.");
             }
-            string phonemesPath = Path.Combine(rootPath, dsConfig.phonemes);
+            string phonemesPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes);
             phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
             //Load models
             if (dsConfig.linguistic == null) {
                 throw new Exception("Configuration key \"linguistic\" is null.");
             }
-            var linguisticModelPath = Path.Join(rootPath, dsConfig.linguistic);
+            var linguisticModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.linguistic);
             var linguisticModelBytes = File.ReadAllBytes(linguisticModelPath);
             linguisticHash = XXH64.DigestOf(linguisticModelBytes);
             linguisticModel = Onnx.getInferenceSession(linguisticModelBytes);
-            var pitchModelPath = Path.Join(rootPath, dsConfig.pitch);
+            var pitchModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.pitch);
             var pitchModelBytes = File.ReadAllBytes(pitchModelPath);
             pitchHash = XXH64.DigestOf(pitchModelBytes);
             pitchModel = Onnx.getInferenceSession(pitchModelBytes);
             frameMs = 1000f * dsConfig.hop_size / dsConfig.sample_rate;
             //Load g2p
-            g2p = LoadG2p(rootPath);
+            g2p = LoadG2p(rootPath, singerLocation);
         }
 
-        protected IG2p LoadG2p(string rootPath) {
-            // Load dictionary from singer folder.
-            string file = Path.Combine(rootPath, "dsdict.yaml");
-            if(!File.Exists(file)){
-                throw new Exception($"File not found: {file}");
-            }
-            var g2pBuilder = G2pDictionary.NewBuilder().Load(File.ReadAllText(file));
-            //SP and AP should always be vowel
-            g2pBuilder.AddSymbol("SP", true);
-            g2pBuilder.AddSymbol("AP", true);
-            return g2pBuilder.Build();
-        }
+        protected IG2p LoadG2p(string rootPath, string? singerLocation = null) =>
+            DiffSingerUtils.LoadSymbolTypeG2p(rootPath, singerLocation, dsConfig.phonemes);
 
         public DiffSingerSpeakerEmbedManager getSpeakerEmbedManager(){
             if(speakerEmbedManager is null) {
@@ -102,7 +92,7 @@ namespace OpenUtau.Core.DiffSinger
         int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by pitch model. Please check {Path.Combine(rootPath, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by pitch model. Please check {DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes)}");
             }
             return token;
         }
@@ -113,6 +103,8 @@ namespace OpenUtau.Core.DiffSinger
             var endMs = phrase.notes[^1].endMs + DiffSingerUtils.GetTailMs(phrase);
             int headFrames = DiffSingerUtils.headFrames;
             int tailFrames = DiffSingerUtils.tailFrames;
+            bool useWordEncode = linguisticModel.InputMetadata.ContainsKey("word_div") ||
+                (!linguisticModel.InputMetadata.ContainsKey("ph_dur") && dsConfig.predict_dur);
             //Check if all phonemes are defined in dsdict.yaml (for their types)
             foreach (var phone in phrase.phones) {
                 if (!g2p.IsValidSymbol(phone.phoneme)) {
@@ -129,7 +121,7 @@ namespace OpenUtau.Core.DiffSinger
                 .Select(x => (Int64)PhonemeTokenize(x))
                 .ToArray();
             var ph_dur = phrase.phones
-                .Select(p=>(int)Math.Round(p.endMs/frameMs) - (int)Math.Round(p.positionMs/frameMs))
+                .Select(p => Math.Max(0, (int)Math.Round(p.endMs/frameMs) - (int)Math.Round(p.positionMs/frameMs)))
                 .Prepend(headFrames)
                 .Append(tailFrames)
                 .ToArray();
@@ -137,8 +129,7 @@ namespace OpenUtau.Core.DiffSinger
             linguisticInputs.Add(NamedOnnxValue.CreateFromTensor("tokens",
                 new DenseTensor<Int64>(tokens, new int[] { tokens.Length }, false)
                 .Reshape(new int[] { 1, tokens.Length })));
-            if(dsConfig.predict_dur){
-                //if predict_dur is true, use word encode mode
+            if (useWordEncode) {
                 var vowelIds = Enumerable.Range(0,phrase.phones.Length)
                     .Where(i=>g2p.IsVowel(phrase.phones[i].phoneme))
                     .ToArray();
@@ -149,11 +140,7 @@ namespace OpenUtau.Core.DiffSinger
                     .Prepend(vowelIds[0] + 1)
                     .Append(phrase.phones.Length - vowelIds[^1] + 1)
                     .ToArray();
-                var word_dur = vowelIds.Zip(vowelIds.Skip(1),
-                        (a,b)=>(Int64)(phrase.phones[b-1].endMs/frameMs) - (Int64)(phrase.phones[a].positionMs/frameMs))
-                    .Prepend((Int64)(phrase.phones[vowelIds[0]].positionMs/frameMs) - (Int64)(phrase.phones[0].positionMs/frameMs) + headFrames)
-                    .Append((Int64)(phrase.notes[^1].endMs/frameMs) - (Int64)(phrase.phones[vowelIds[^1]].positionMs/frameMs) + tailFrames)
-                    .ToArray();
+                var word_dur = DiffSingerUtils.ComputeWordDurationsFromPhonemeDurations(ph_dur, word_div);
                 linguisticInputs.Add(NamedOnnxValue.CreateFromTensor("word_div",
                     new DenseTensor<Int64>(word_div, new int[] { word_div.Length }, false)
                     .Reshape(new int[] { 1, word_div.Length })));
@@ -161,7 +148,6 @@ namespace OpenUtau.Core.DiffSinger
                     new DenseTensor<Int64>(word_dur, new int[] { word_dur.Length }, false)
                     .Reshape(new int[] { 1, word_dur.Length })));
             } else {
-                //if predict_dur is false, use phoneme encode mode
                 linguisticInputs.Add(NamedOnnxValue.CreateFromTensor("ph_dur",
                     new DenseTensor<Int64>(ph_dur.Select(x=>(Int64)x).ToArray(), new int[] { ph_dur.Length }, false)
                     .Reshape(new int[] { 1, ph_dur.Length })));

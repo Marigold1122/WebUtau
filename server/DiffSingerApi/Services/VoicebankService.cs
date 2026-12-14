@@ -39,40 +39,7 @@ public class VoicebankService {
                 await zipStream.CopyToAsync(fs);
             }
 
-            // Extract to voicebanks directory
-            var extractDir = Path.Combine(_synthesisService.VoicebanksDir,
-                Path.GetFileNameWithoutExtension(fileName));
-
-            if (Directory.Exists(extractDir))
-                Directory.Delete(extractDir, true);
-
-            ZipFile.ExtractToDirectory(tempZip, extractDir);
-
-            // Check if the zip had a single root folder — flatten if so
-            var entries = Directory.GetFileSystemEntries(extractDir);
-            if (entries.Length == 1 && Directory.Exists(entries[0])) {
-                var innerDir = entries[0];
-                var finalDir = Path.Combine(_synthesisService.VoicebanksDir,
-                    Path.GetFileName(innerDir));
-                if (finalDir != extractDir) {
-                    if (Directory.Exists(finalDir))
-                        Directory.Delete(finalDir, true);
-                    Directory.Move(innerDir, finalDir);
-                    Directory.Delete(extractDir, true);
-                    extractDir = finalDir;
-                }
-            }
-
-            // Validate: must contain dsconfig.yaml or character.txt
-            var hasConfig = File.Exists(Path.Combine(extractDir, "dsconfig.yaml"))
-                || File.Exists(Path.Combine(extractDir, "character.txt"));
-            if (!hasConfig) {
-                Directory.Delete(extractDir, true);
-                throw new InvalidOperationException(
-                    "Invalid voicebank: missing dsconfig.yaml or character.txt");
-            }
-
-            // Reload singers on the worker thread
+            var extractDir = InstallArchive(tempZip, fileName, _synthesisService.VoicebanksDir);
             _synthesisService.ReloadSingers();
 
             Log.Information("Voicebank uploaded: {Dir}", extractDir);
@@ -82,4 +49,40 @@ public class VoicebankService {
                 File.Delete(tempZip);
         }
     }
+
+    internal static string InstallArchive(string zipPath, string fileName, string voicebanksDir) {
+        var staging = Path.Combine(voicebanksDir, $".upload-{Guid.NewGuid():N}");
+        try {
+            ZipFile.ExtractToDirectory(zipPath, staging);
+            var root = staging;
+            while (!File.Exists(Path.Combine(root, "character.txt")) &&
+                   !File.Exists(Path.Combine(root, "dsconfig.yaml")) &&
+                   !File.Exists(Path.Combine(root, "dsmain", "dsconfig.yaml"))) {
+                var entries = Directory.EnumerateFileSystemEntries(root)
+                    .Where(path => !IsIgnoredEntry(Path.GetFileName(path))).Take(2).ToArray();
+                if (entries.Length != 1 || !Directory.Exists(entries[0])) {
+                    throw new InvalidOperationException("声库缺少 character.txt、dsconfig.yaml 或 dsmain/dsconfig.yaml");
+                }
+                root = entries[0];
+            }
+
+            var name = root == staging ? Path.GetFileNameWithoutExtension(fileName) : Path.GetFileName(root);
+            if (string.IsNullOrWhiteSpace(name) || IsIgnoredEntry(name)) {
+                throw new InvalidOperationException("声库目录名无效");
+            }
+            var charTxtPath = Path.Combine(root, "character.txt");
+            if (!File.Exists(charTxtPath)) {
+                File.WriteAllText(charTxtPath, $"name={name}\n", System.Text.Encoding.UTF8);
+            }
+            var destination = Path.Combine(voicebanksDir, name);
+            if (Directory.Exists(destination)) Directory.Delete(destination, true);
+            Directory.Move(root, destination);
+            return destination;
+        } finally {
+            if (Directory.Exists(staging)) Directory.Delete(staging, true);
+        }
+    }
+
+    internal static bool IsIgnoredEntry(string name) =>
+        name.StartsWith('.') || name.Equals("__MACOSX", StringComparison.OrdinalIgnoreCase);
 }

@@ -25,11 +25,11 @@ namespace OpenUtau.Core.DiffSinger {
         public DsVocoder(string name) {
             byte[] model;
             try {
-                Location = Path.Combine(PathManager.Inst.DependencyPath, name);
+                Location = DiffSingerUtils.ResolvePath(PathManager.Inst.DependencyPath, name);
                 config = Core.Yaml.DefaultDeserializer.Deserialize<DsVocoderConfig>(
                     File.ReadAllText(Path.Combine(Location, "vocoder.yaml"),
                         System.Text.Encoding.UTF8));
-                model = File.ReadAllBytes(Path.Combine(Location, config.model));
+                model = File.ReadAllBytes(DiffSingerUtils.ResolvePath(Location, config.model));
             }
             catch (Exception ex) {
                 throw new MessageCustomizableException(
