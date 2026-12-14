@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using K4os.Hash.xxHash;
@@ -12,6 +11,8 @@ using OpenUtau.Api;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("DiffSingerApi.Tests")]
+
 namespace OpenUtau.Core.DiffSinger
 {
     public abstract class DiffSingerBasePhonemizer : MachineLearningPhonemizer
@@ -22,32 +23,77 @@ namespace OpenUtau.Core.DiffSinger
         string rootPath;
         protected string? singerLocation { get; private set; }
         float frameMs;
-        ulong linguisticHash;
-        ulong durationHash;
-        private sealed class SharedOnnxSession(byte[] model) {
-            public readonly InferenceSession Session = new(model);
-            public readonly object Lock = new();
-        }
+        // 音素器只持有模型标识。被淘汰后可按路径重新加载，但不混用替换后的模型。
+        internal record ModelKey(string Path, ulong Hash);
 
-        private static readonly ConcurrentDictionary<string, Lazy<SharedOnnxSession>> sessions =
-            new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        internal sealed class SessionCache<T>(Func<byte[],T> create, int capacity = 16) where T : IDisposable {
+            private sealed class Entry(ModelKey key, T session) {
+                public readonly ModelKey Key = key;
+                public readonly T Session = session;
+                public long LastUse;
+                public int Users;
+                public bool Retired;
+            }
 
-        private static SharedOnnxSession LoadSharedSession(string path, out ulong hash) {
-            var bytes = File.ReadAllBytes(path);
-            hash = XXH64.DigestOf(bytes);
-            var key = Path.GetFullPath(path) + ":" + hash;
-            var lazy = sessions.GetOrAdd(key, _ => new Lazy<SharedOnnxSession>(() => new(bytes)));
-            try {
-                return lazy.Value;
-            } catch {
-                // 只移除本次失败的实例，让后续请求可以重试。
-                sessions.TryRemove(new KeyValuePair<string, Lazy<SharedOnnxSession>>(key, lazy));
-                throw;
+            private long clock;
+            private readonly Dictionary<string,Entry> entries = new(
+                OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+            private void Retire(Entry entry) {
+                entries.Remove(entry.Key.Path);
+                entry.Retired = true;
+                if (entry.Users == 0) entry.Session.Dispose();
+            }
+
+            public void Clear() {
+                lock (entries) {
+                    foreach (var entry in entries.Values.ToArray()) Retire(entry);
+                }
+            }
+
+            private Entry Load(string path, ulong? expected) {
+                var bytes = File.ReadAllBytes(path);
+                var hash = XXH64.DigestOf(bytes);
+                if (expected.HasValue && hash != expected)
+                    throw new InvalidDataException("声库模型已替换，请重新加载声库");
+                if (!entries.TryGetValue(path, out var entry) || entry.Key.Hash != hash) {
+                    var replacement = new Entry(new ModelKey(path,hash),create(bytes));
+                    if (entry != null) Retire(entry);
+                    if (entries.Count >= capacity) Retire(entries.Values.MinBy(e => e.LastUse)!);
+                    entries[path] = entry = replacement;
+                }
+                entry.LastUse = ++clock;
+                return entry;
+            }
+
+            public ModelKey Open(string path) {
+                lock (entries) return Load(Path.GetFullPath(path),null).Key;
+            }
+
+            public void Use(ModelKey key, Action<T> run) {
+                Entry entry;
+                lock (entries) {
+                    entry = entries.TryGetValue(key.Path,out var cached) && cached.Key.Hash == key.Hash
+                        ? cached : Load(key.Path,key.Hash);
+                    entry.LastUse = ++clock;
+                    entry.Users++;
+                }
+                try {
+                    lock (entry) run(entry.Session);
+                } finally {
+                    // 替换或清理时，等最后一个推理调用退出后再释放原生资源。
+                    lock (entries) {
+                        if (--entry.Users == 0 && entry.Retired) entry.Session.Dispose();
+                    }
+                }
             }
         }
 
-        SharedOnnxSession linguisticModel;
-        SharedOnnxSession durationModel;
+        private static readonly SessionCache<InferenceSession> sessions = new(bytes => new InferenceSession(bytes));
+        public static void ClearSharedSessions() => sessions.Clear();
+
+        ModelKey linguisticModel;
+        ModelKey durationModel;
         IG2p g2p;
         Dictionary<string, int> phonemeTokens;
         DiffSingerSpeakerEmbedManager speakerEmbedManager;
@@ -132,7 +178,7 @@ namespace OpenUtau.Core.DiffSinger
             }
             var linguisticModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.linguistic, singerLocation ?? rootPath);
             try {
-                linguisticModel = LoadSharedSession(linguisticModelPath, out linguisticHash);
+                linguisticModel = sessions.Open(linguisticModelPath);
             } catch (Exception e) {
                 Log.Error(e, $"failed to load linguistic model from {linguisticModelPath}");
                 return false;
@@ -143,7 +189,7 @@ namespace OpenUtau.Core.DiffSinger
             }
             var durationModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.dur, singerLocation ?? rootPath);
             try {
-                durationModel = LoadSharedSession(durationModelPath, out durationHash);
+                durationModel = sessions.Open(durationModelPath);
             } catch (Exception e) {
                 Log.Error(e, $"failed to load duration model from {durationModelPath}");
                 return false;
@@ -395,14 +441,14 @@ namespace OpenUtau.Core.DiffSinger
                     .Reshape(new int[] { 1, langIdByPhone.Length });
                 linguisticInputs.Add(NamedOnnxValue.CreateFromTensor("languages", langIdTensor));
             }
-            Tensor<float> encoder_out;
-            Tensor<bool> x_masks;
-            lock (linguisticModel.Lock) {
-                Onnx.VerifyInputNames(linguisticModel.Session, linguisticInputs);
-                using var outputs = linguisticModel.Session.Run(linguisticInputs);
+            Tensor<float> encoder_out = null!;
+            Tensor<bool> x_masks = null!;
+            sessions.Use(linguisticModel, session => {
+                Onnx.VerifyInputNames(session, linguisticInputs);
+                using var outputs = session.Run(linguisticInputs);
                 encoder_out = outputs.First(o => o.Name == "encoder_out").AsTensor<float>().Clone();
                 x_masks = outputs.First(o => o.Name == "x_masks").AsTensor<bool>().Clone();
-            }
+            });
             //Duration Predictor
             var ph_midi = phrasePhonemes
                 .SelectMany(n=>Enumerable.Repeat((Int64)n.Tone, n.Phonemes.Count))
@@ -424,17 +470,17 @@ namespace OpenUtau.Core.DiffSinger
                 var spkEmbedTensor = speakerEmbedManager.PhraseSpeakerEmbedByPhone(speakersByPhone);
                 durationInputs.Add(NamedOnnxValue.CreateFromTensor("spk_embed", spkEmbedTensor));
             }
-            bool feedWordInputs = string.Equals(dsConfig.dur_type, "rel", StringComparison.OrdinalIgnoreCase) ||
-                (string.IsNullOrEmpty(dsConfig.dur_type) && durationModel.Session.InputMetadata.ContainsKey("word_div"));
-            if (feedWordInputs) {
-                durationInputs.AddRange(linguisticInputs.Where(input => input.Name is "word_div" or "word_dur"));
-            }
-            List<double> durationFrames;
-            lock (durationModel.Lock) {
-                Onnx.VerifyInputNames(durationModel.Session, durationInputs);
-                using var outputs = durationModel.Session.Run(durationInputs);
+            List<double> durationFrames = null!;
+            sessions.Use(durationModel, session => {
+                bool feedWordInputs = string.Equals(dsConfig.dur_type, "rel", StringComparison.OrdinalIgnoreCase) ||
+                    (string.IsNullOrEmpty(dsConfig.dur_type) && session.InputMetadata.ContainsKey("word_div"));
+                if (feedWordInputs) {
+                    durationInputs.AddRange(linguisticInputs.Where(input => input.Name is "word_div" or "word_dur"));
+                }
+                Onnx.VerifyInputNames(session, durationInputs);
+                using var outputs = session.Run(durationInputs);
                 durationFrames = outputs.First().AsTensor<float>().Select(x => (double)x).ToList();
-            }
+            });
 
             //Alignment
             //(the index of the phoneme to be aligned, the Ms position of the phoneme)

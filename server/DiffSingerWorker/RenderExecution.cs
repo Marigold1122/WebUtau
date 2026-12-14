@@ -18,9 +18,8 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
     private SynthesisJob job = null!;
     private string prefix = "";
 
-    public async Task<bool> ExecuteAsync(QueueClaim claim, CancellationToken force) {
-        var original = await jobs.GetAsync(claim.JobId,claim.OwnerId);
-        if (original?.Active != true || !await queue.RenewAsync(claim)) return false;
+    public async Task<bool> ExecuteAsync(QueueClaim claim, InternetJobRecord original, CancellationToken force) {
+        if (!await queue.RenewAsync(claim)) return false;
         state = original;
         prefix = $"{claim.JobId}/{claim.Lease}";
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(force);
@@ -55,7 +54,9 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
                         EditError = ex is InvalidDataException ? "edit_rejected" : "edit_failed" }
                     : state with { Status = cancelled ? "cancelled" : "failed", Pending = null, Progress = null,
                         OutputKey = null, Error = cancelled ? "任务已取消" : "合成失败" };
-                var saved = await jobs.SaveAsync(failure);
+                var saved = state.Pending != null && !await jobs.CanApplyAsync(state.Pending)
+                    ? await jobs.AbortEditAsync(state,true)
+                    : await jobs.SaveAsync(failure,state.Pending,"failed");
                 if (saved != null) await queue.PublishAsync(saved);
                 else if (await jobs.GetAsync(claim.JobId,claim.OwnerId) == null)
                     await files.DeletePrefixAsync(claim.JobId+"/");
@@ -112,6 +113,9 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
         }
         ct.ThrowIfCancellationRequested();
         var pending = state.Pending;
+        // 应用仅修改本进程缓存，提交时再次核对命令和任务版本。竞争失败会逐出缓存。
+        if (pending != null && !await jobs.CanApplyAsync(pending))
+            throw new OperationCanceledException("编辑已过期");
         var response = pending == null ? state.EditResponse : Apply(pending,replay:false);
         job.Revision = pending?.Revision ?? state.Revision;
         job.Status = "rendering";
@@ -143,10 +147,12 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
                 var request = payload.Deserialize<EditNotesRequest>()!;
                 if (request.Edits == null || request.Edits.Any(e => e.Position < 0 || e.Duration < 0 || e.NewPosition < 0 ||
                     e.Tone is < 0 or > 127 || e.NewTone is < 0 or > 127 ||
-                    job.Project!.timeAxis.TickPosToMsPos((double)(e.NewPosition ?? e.Position)+e.Duration) > options.MaxSongDurationSeconds*1000L) ||
-                    job.VoiceParts!.Sum(p => p.notes.Count) + request.Edits.Count(e => e.Action == "add") > options.MaxNoteCount)
+                    job.Project!.timeAxis.TickPosToMsPos((double)(e.NewPosition ?? e.Position)+e.Duration) > options.MaxSongDurationSeconds*1000L))
                     throw new InvalidDataException("音符编辑超限");
-                result = edits.EditNotes(id,request);
+                job.ValidateEditedNotes = () => ValidateBudget(job.VoiceParts!,options,
+                    tick => job.Project!.timeAxis.TickPosToMsPos(tick));
+                try { result = edits.EditNotes(id,request); }
+                finally { job.ValidateEditedNotes = null; }
                 break;
             case "phoneme_timing":
                 var timing = payload.Deserialize<PhonemeTimingEditRequest>()!;
@@ -157,6 +163,19 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
         }
         if (result is not OkObjectResult ok) throw new InvalidDataException("编辑未通过校验");
         return JsonSerializer.SerializeToElement(ok.Value,Web);
+    }
+
+    internal static void ValidateBudget(IEnumerable<OpenUtau.Core.Ustx.UVoicePart> parts,
+        ServiceRuntimeOptions options, Func<double,double> milliseconds) {
+        var count = 0;
+        foreach (var part in parts) {
+            foreach (var note in part.notes) {
+                var end = (double)part.position + note.position + note.duration;
+                if (++count > options.MaxNoteCount || end > int.MaxValue ||
+                    milliseconds(end) > options.MaxSongDurationSeconds * 1000L)
+                    throw new InvalidDataException("音符编辑超限");
+            }
+        }
     }
 
     private async Task UploadAsync(string key,string path,CancellationToken ct) =>

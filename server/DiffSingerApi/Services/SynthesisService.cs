@@ -759,7 +759,19 @@ public partial class SynthesisService : IHostedService {
     /// 渲染顺序：优先渲染 PriorityPhraseIndex 开始的连续短语，然后回头补未渲染的
     /// edit-notes 会通过清除 RenderedSet 中的 index 来让本循环重新渲染受影响的短语
     /// </summary>
-    private void RenderPhrases(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer, CancellationToken jobToken = default, Action<int>? phraseFinished = null) {
+    internal void RenderPhrases(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer, CancellationToken jobToken = default, Action<int>? phraseFinished = null) {
+        try {
+            RenderPhraseLoop(job, allPhrases, renderer, jobToken, phraseFinished);
+        } finally {
+            lock (job.RenderLock) {
+                job.CurrentPhraseCts = null;
+                job.CurrentPhraseQuietGate.Set();
+            }
+        }
+    }
+
+    private void RenderPhraseLoop(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer,
+        CancellationToken jobToken, Action<int>? phraseFinished) {
         while (true) {
             job.RenderGate.Wait(jobToken);
             int nextIndex;
@@ -1579,6 +1591,8 @@ public partial class SynthesisService : IHostedService {
             }
         }
 
+        // 移动保留原时长，按修改后的实际音符检查，再启动音素化。
+        job.ValidateEditedNotes?.Invoke();
         // 重新音素化 + 重建 renderPhrases
         Log.Information("Job {JobId}: ValidateFull after note edits...", job.JobId);
         job.Progress = "Phonemizing...";

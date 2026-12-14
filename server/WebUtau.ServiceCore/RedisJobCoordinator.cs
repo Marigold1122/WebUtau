@@ -7,9 +7,15 @@ public record QueueClaim(string JobId, string OwnerId, string Lease);
 public record QueueRejection(string Code, int RetryAfterSeconds);
 
 public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDisposable {
-    private readonly ConnectionMultiplexer redis = ConnectionMultiplexer.Connect(options.RedisConnectionString);
+    private readonly object sync = new();
+    private ConnectionMultiplexer? connection;
+    private ConnectionMultiplexer redis {
+        get {
+            lock (sync) return connection ??= ConnectionMultiplexer.Connect(options.RedisConnectionString);
+        }
+    }
     private IDatabase Db => redis.GetDatabase();
-    public void Dispose() => redis.Dispose();
+    public void Dispose() => connection?.Dispose();
     public Task PingAsync() => Db.PingAsync();
     private const string Root = "webutau:";
     private static RedisChannel Events(string id) => RedisChannel.Literal(Root + "events:" + id);
@@ -22,21 +28,32 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
     }
 
     public async Task HeartbeatAsync(PublishedVoicebank[] singers) {
-        await Db.StringSetAsync(Root+"voicebanks", JsonSerializer.Serialize(singers), TimeSpan.FromSeconds(30));
-        await Db.StringSetAsync(Root+"worker:hb:"+options.WorkerId, "1", TimeSpan.FromSeconds(30));
-        await Db.SetAddAsync(Root+"workers", options.WorkerId);
+        await Db.ScriptEvaluateAsync("""
+            redis.call('set',KEYS[1],ARGV[1],'EX',30)
+            redis.call('set',KEYS[2],'1','EX',30)
+            redis.call('sadd',KEYS[3],ARGV[2])
+            """, [Root+"worker:vb:"+options.WorkerId,Root+"worker:hb:"+options.WorkerId,Root+"workers"],
+            [JsonSerializer.Serialize(singers),options.WorkerId]);
     }
-    public Task WithdrawAsync() => Db.KeyDeleteAsync(Root+"worker:hb:"+options.WorkerId);
+    public Task WithdrawAsync() => Db.KeyDeleteAsync(new RedisKey[] {
+        Root+"worker:hb:"+options.WorkerId, Root+"worker:vb:"+options.WorkerId });
     public async Task<bool> HasHealthyWorkerAsync() {
         foreach (var worker in await Db.SetMembersAsync(Root+"workers"))
             if (await Db.KeyExistsAsync(Root+"worker:hb:"+worker)) return true;
         return false;
     }
     public async Task<PublishedVoicebank[]> VoicebanksAsync() {
-        var json = await Db.StringGetAsync(Root+"voicebanks");
-        return json.IsNull ? [] : JsonSerializer.Deserialize<PublishedVoicebank[]>(json.ToString())!
-            .Where(v => options.Allows(v.Id) && v.SingerType == "DiffSinger").ToArray();
+        var keys = (await Db.SetMembersAsync(Root+"workers"))
+            .Select(w => (RedisKey)(Root+"worker:vb:"+w)).ToArray();
+        if (keys.Length == 0) return [];
+        var lists = await Db.StringGetAsync(keys);
+        return MergeVoicebanks(options,lists.Where(x => !x.IsNull)
+            .SelectMany(x => JsonSerializer.Deserialize<PublishedVoicebank[]>(x.ToString())!));
     }
+
+    public static PublishedVoicebank[] MergeVoicebanks(ServiceRuntimeOptions options, IEnumerable<PublishedVoicebank> banks) =>
+        banks.Where(v => options.Allows(v.Id) && v.SingerType == "DiffSinger")
+            .DistinctBy(v => v.Id).OrderBy(v => v.Id,StringComparer.Ordinal).ToArray();
 
     // 队列列表决定实际优先级，有序集合记录全局入队次序。脚本内同时更新游客占用。
     private const string QueueState = """
@@ -46,6 +63,7 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
         local owners=p..'owners'
         local routes=p..'routes'
         local leases=p..'leases'
+        local commands=p..'commands'
         local edit=p..'q:edit'
         local synth=p..'q:synth'
         local now=tonumber(redis.call('time')[1])
@@ -59,7 +77,7 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
           redis.call('zadd',waiting,redis.call('incr',p..'seq'),id)
           redis.call('rpush',q,id)
         end
-        local function remove(id)
+        local function remove(id,keepCommand)
           local owner=redis.call('hget',owners,id)
           if not owner then return end
           local q=redis.call('hget',routes,id)
@@ -69,6 +87,7 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
           redis.call('zrem',waiting,id)
           redis.call('zrem',active,id)
           redis.call('hdel',leases,id)
+          if not keepCommand then redis.call('hdel',commands,id) end
           redis.call('hdel',routes,id)
           redis.call('hdel',owners,id)
         end
@@ -87,12 +106,27 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
               q=edit
               if worker~='' and redis.call('exists',p..'worker:hb:'..worker)==1 then q=p..'q:worker:'..worker end
             end
+            if ARGV[7]=='1' then redis.call('hset',commands,id,ARGV[8]) end
             push(id,owner,q)
             return ''
             """, values: [job.JobId, job.OwnerId, job.WorkerId ?? "", options.MaxActiveJobsPerGuest,
-                options.MaxQueuedJobsPerGuest, options.MaxGlobalQueuedJobs, job.Pending == null ? "0" : "1"]);
+                options.MaxQueuedJobsPerGuest, options.MaxGlobalQueuedJobs, job.Pending == null ? "0" : "1",
+                job.Pending?.CommandId.ToString() ?? ""]);
         return result.ToString() == "" ? null : new(result.ToString(), options.EstimatedSecondsPerJob);
     }
+
+    public Task DropWaitingEditAsync(JobCommandRecord command) => Db.ScriptEvaluateAsync(QueueState + """
+        if redis.call('hexists',leases,ARGV[1])==0 and redis.call('hget',commands,ARGV[1])==ARGV[2] then
+          remove(ARGV[1])
+        end
+        """, values: [command.JobId,command.CommandId.ToString()]);
+
+    public Task RequeueAsync(QueueClaim claim, bool editing) => Db.ScriptEvaluateAsync(QueueState + """
+        if redis.call('hget',leases,ARGV[1])==ARGV[2] then
+          remove(ARGV[1],true)
+          push(ARGV[1],ARGV[3],ARGV[4]=='1' and edit or synth)
+        end
+        """, values: [claim.JobId,claim.Lease,claim.OwnerId,editing ? "1" : "0"]);
 
     public async Task<long?> GetQueuePositionAsync(string id) => await Db.SortedSetRankAsync(Root+"waiting", id) + 1;
 
@@ -102,7 +136,7 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
             -- 进程崩溃后回收租约，失去心跳的亲和队列降级到全局编辑队列。
             for _,id in ipairs(redis.call('zrangebyscore',active,'-inf',now)) do
               local owner=redis.call('hget',owners,id)
-              remove(id)
+              remove(id,true)
               if owner then push(id,owner,edit) end
             end
             for _,worker in ipairs(redis.call('smembers',p..'workers')) do
@@ -120,7 +154,7 @@ public sealed class RedisJobCoordinator(ServiceRuntimeOptions options) : IDispos
               for _,id in ipairs(redis.call('lrange',q,0,-1)) do
                 local owner=redis.call('hget',owners,id)
                 if count(owner,'running:')<tonumber(ARGV[3]) then
-                  remove(id)
+                  remove(id,true)
                   redis.call('hset',owners,id,owner)
                   redis.call('sadd',p..'running:'..owner,id)
                   redis.call('hset',leases,id,ARGV[2])

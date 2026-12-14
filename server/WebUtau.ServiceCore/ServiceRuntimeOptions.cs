@@ -26,6 +26,7 @@ public sealed class ServiceRuntimeOptions {
     public int MaxSongDurationSeconds { get; set; } = 600;
     public int MaxNoteCount { get; set; } = 5000;
     public int MaxVocalTracks { get; set; } = 1;
+    public int MaxPitchDeviationPoints { get; set; } = 100_000;
     public int MaxEditCommandsPerRequest { get; set; } = 200;
     public int MaxActiveJobsPerGuest { get; set; } = 1;
     public int MaxQueuedJobsPerGuest { get; set; } = 1;

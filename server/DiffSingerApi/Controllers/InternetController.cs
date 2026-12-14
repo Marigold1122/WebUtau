@@ -112,8 +112,11 @@ public sealed class InternetController(InternetSynthesisCoordinator coordinator,
     [HttpPost("jobs/{id}/phoneme-timings")]
     public Task<IActionResult> TimingEdit(PhonemeTimingEditRequest req) => Edit("phoneme_timing", req, 1);
 
+    internal static bool OverBudget(ServiceRuntimeOptions options, string type, int count) =>
+        count > (type == "pitch" ? options.MaxPitchDeviationPoints : options.MaxEditCommandsPerRequest);
+
     private async Task<IActionResult> Edit(string type, object req, int count) {
-        if (count > options.MaxEditCommandsPerRequest) return BadRequest(new { error = "too_many_commands" });
+        if (OverBudget(options, type, count)) return BadRequest(new { error = "too_many_commands" });
         if (!await redis.HasHealthyWorkerAsync()) return Reject(new("worker_unavailable",options.EstimatedSecondsPerJob));
         var (result, rejection) = await coordinator.EditAsync(job,type,req,Abort);
         if (rejection != null) return Reject(rejection);

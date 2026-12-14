@@ -16,7 +16,7 @@ public partial class SynthesisService {
         Preferences.Default.OnnxRunner = options.RequireGpu ? "CUDA" : Environment.GetEnvironmentVariable("MELODY_ONNX_RUNNER") ?? "CPU";
         Preferences.Default.OnnxGpu = 0;
         if (options.RequireGpu && !Onnx.TryValidateCuda(0, out var error))
-            throw new InvalidOperationException($"CUDA 校验失败，{error}");
+            throw new GpuValidationException($"CUDA 校验失败，{error}");
         Preferences.Default.AdditionalSingerPath = _voicebanksDir;
         Directory.CreateDirectory(PathManager.Inst.CachePath);
         DocManager.Inst.Initialize(Thread.CurrentThread, TaskScheduler.Default);
@@ -75,3 +75,5 @@ public partial class SynthesisService {
     internal void Render(SynthesisJob job, CancellationToken ct, Action<int>? publish = null) =>
         RenderPhrases(job, job.AllPhrases!, job.Renderer!, ct, publish);
 }
+
+internal sealed class GpuValidationException(string message) : Exception(message);

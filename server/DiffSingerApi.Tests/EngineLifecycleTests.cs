@@ -39,6 +39,29 @@ public sealed class EngineLifecycleTests : IDisposable {
     }
 
     [Fact]
+    public void CompletedHotProjectAllowsConsecutiveImmediateEdits() {
+        var path = Path.Combine(root,"hot_p0.wav");
+        using (var writer = new NAudio.Wave.WaveFileWriter(path,new NAudio.Wave.WaveFormat(44100,16,1)))
+            writer.WriteSample(0.25f);
+        var service = CreateService();
+        var job = new SynthesisJob {
+            JobId = "hot", AllPhrases = [null!],
+            Phrases = [new() { Status = "completed", OutputPath = path, DurationMs = 10 }]
+        };
+        job.RenderedSet.Add(0);
+        for (int i = 0; i < 2; i++) {
+            service.RenderPhrases(job,job.AllPhrases,null!);
+            Assert.Equal("completed",job.Status);
+            using var scope = service.BeginEdit(job,0);
+            Assert.True(job.CurrentPhraseQuietGate.IsSet);
+        }
+        job.CurrentPhraseQuietGate.Reset();
+        Assert.Throws<OperationCanceledException>(() =>
+            service.RenderPhrases(job,job.AllPhrases,null!,new CancellationToken(true)));
+        Assert.True(job.CurrentPhraseQuietGate.IsSet);
+    }
+
+    [Fact]
     public void BusyRenderRejectsEditAndRestoresGate() {
         var service = CreateService();
         var job = new SynthesisJob { Status = "rendering" };

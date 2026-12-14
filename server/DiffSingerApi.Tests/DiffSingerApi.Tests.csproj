@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../DiffSingerWorker/DiffSingerWorker.csproj" Aliases="worker" />
     <ProjectReference Include="..\DiffSingerApi\DiffSingerApi.csproj" />
   </ItemGroup>
 

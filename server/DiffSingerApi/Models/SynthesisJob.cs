@@ -4,6 +4,7 @@ using OpenUtau.Core.Ustx;
 namespace DiffSingerApi.Models;
 
 public class SynthesisJob {
+    internal Action? ValidateEditedNotes { get; set; }
     public string JobId { get; set; } = string.Empty;
     public string MidiPath { get; set; } = string.Empty;
     public string SingerId { get; set; } = string.Empty;
