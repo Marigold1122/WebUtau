@@ -9,13 +9,13 @@ public partial class SynthesisService {
     public PhonemeTimingEditResponse ApplyPhonemeTimingEditAndRerender(
         SynthesisJob job,
         PhonemeTimingEditRequest request) {
+        using var editScope = BeginEdit(job);
         EnsurePhonemeTimingContext(job);
 
         var previousStatus = job.Status;
         var previousProgress = job.Progress;
         var phaseStateResolved = false;
         EnterInteractivePreparationPhase(job, "Waiting for current render to yield...");
-        PauseRenderLoopAndAwaitQuietPhrase(job, "Waiting for current render to yield...");
 
         try {
             var beforeSnapshot = PhonemeTimingAdapter.ReadSnapshot(job);
@@ -33,13 +33,8 @@ public partial class SynthesisService {
             QueuePhonemeTimingRerender(job, affectedIndices);
             CleanupJobOutputArtifacts(job.JobId, CollectReferencedPhraseOutputPaths(job));
 
-            var shouldStartDetachedRender = previousStatus is "completed" or "ready";
             TransitionToBackgroundRenderPhase(job, affectedIndices.Count, job.AllPhrases?.Count ?? 0);
             phaseStateResolved = true;
-
-            if (shouldStartDetachedRender) {
-                StartDetachedPhonemeTimingRender(job, job.AllPhrases!, job.Renderer!);
-            }
 
             var snapshot = PhonemeTimingAdapter.ReadSnapshot(job);
             Log.Information(
@@ -58,7 +53,6 @@ public partial class SynthesisService {
             if (!phaseStateResolved) {
                 RestoreInteractivePhaseState(job, previousStatus, previousProgress);
             }
-            job.RenderGate.Set();
         }
     }
 
@@ -201,38 +195,6 @@ public partial class SynthesisService {
         phrases[index].Status = "pending";
         phrases[index].Error = null;
         phrases[index].OutputPath = null;
-    }
-
-    private void StartDetachedPhonemeTimingRender(SynthesisJob job, List<RenderPhrase> phrases, IRenderer renderer) {
-        Task.Run(() => {
-            try {
-                RenderPhrases(job, phrases, renderer);
-                CompletePhonemeTimingRenderIfDone(job);
-            } catch (Exception ex) {
-                Log.Error(ex, "Job {JobId}: re-render after phoneme timing edit failed.", job.JobId);
-            }
-        });
-    }
-
-    private void CompletePhonemeTimingRenderIfDone(SynthesisJob job) {
-        if (!AllPhonemeTimingPhrasesRendered(job)) {
-            return;
-        }
-        try {
-            var fullOutputPath = Path.Combine(_outputDir, $"{job.JobId}.wav");
-            MergePhrasesToWav(job, fullOutputPath, 44100);
-            job.OutputPath = fullOutputPath;
-        } catch (Exception ex) {
-            Log.Warning("Job {JobId}: full WAV merge after phoneme timing edit failed: {Error}", job.JobId, ex.Message);
-        }
-        job.Status = "completed";
-        job.Progress = null;
-    }
-
-    private static bool AllPhonemeTimingPhrasesRendered(SynthesisJob job) {
-        lock (job.RenderLock) {
-            return job.RenderedSet.Count >= (job.AllPhrases?.Count ?? 0);
-        }
     }
 
     private static PhonemeTimingEditResponse PhonemeTimingResponse(

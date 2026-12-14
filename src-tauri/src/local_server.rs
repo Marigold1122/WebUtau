@@ -92,7 +92,10 @@ async fn serve_asset(State(state): State<AppState>, req: Request) -> Response {
         return res.into_response();
     }
 
-    error_response(StatusCode::NOT_FOUND, format!("asset not found: {}", raw_path))
+    error_response(
+        StatusCode::NOT_FOUND,
+        format!("asset not found: {}", raw_path),
+    )
 }
 
 async fn proxy_backend(State(state): State<AppState>, req: Request) -> Response {
@@ -124,12 +127,21 @@ async fn proxy_request(
     }
     let target_url = format!("{target_base}{path_and_query}");
 
-    let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    let limit = if parts.uri.path() == "/api/voicebanks/upload" {
+        256 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    };
+    let body_bytes = match axum::body::to_bytes(body, limit).await {
         Ok(bytes) => bytes,
         Err(err) => {
+            // 原始 Body 的读取错误会被限流层包装，保留原有的网关错误响应。
+            if std::error::Error::source(&err).is_some_and(|cause| cause.is::<axum::Error>()) {
+                return error_response(StatusCode::BAD_GATEWAY, format!("读取请求体失败：{err}"));
+            }
             return error_response(
-                StatusCode::BAD_GATEWAY,
-                format!("failed to read request body: {err}"),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("请求体超过 {limit} 字节上限"),
             );
         }
     };
@@ -167,7 +179,8 @@ async fn proxy_request(
         }
     };
 
-    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut headers = HeaderMap::new();
     for (name, value) in upstream.headers().iter() {
         if matches!(

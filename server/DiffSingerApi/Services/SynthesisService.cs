@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Text;
 using DiffSingerApi.Models;
 using NAudio.Wave;
@@ -88,11 +87,38 @@ public partial class SynthesisService : IHostedService {
         return Task.CompletedTask;
     }
 
-    public Task StopAsync(CancellationToken cancellationToken) {
+    private readonly HashSet<Task> _activeTasks = new();
+
+    private Task Track(Task task) {
+        lock (_activeTasks) _activeTasks.Add(task);
+        _ = task.ContinueWith(done => {
+            lock (_activeTasks) _activeTasks.Remove(done);
+            if (done.IsFaulted) Log.Error(done.Exception, "后台任务异常");
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return task;
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken) {
         _cts.Cancel();
         _signal.Set();
-        _workerThread?.Join(TimeSpan.FromSeconds(10));
-        return Task.CompletedTask;
+        using var grace = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        grace.CancelAfter(TimeSpan.FromSeconds(30));
+        try {
+            if (_workerThread is { } worker)
+                await Task.Run(() => worker.Join()).WaitAsync(grace.Token);
+            while (true) {
+                Task[] tasks;
+                lock (_activeTasks) tasks = _activeTasks.ToArray();
+                if (tasks.Length == 0) break;
+                try {
+                    await Task.WhenAll(tasks).WaitAsync(grace.Token);
+                } catch (Exception) when (!grace.IsCancellationRequested) {
+                    // Track 已记录异常，继续等待其余任务。
+                }
+            }
+        } catch (OperationCanceledException) {
+            Log.Warning("等待合成任务退出的宽限期已结束");
+        }
     }
 
     public string EnqueueJob(string midiPath, string singerId, string? defaultLanguageCode, List<NoteParamsEdit>? initialNoteParams = null) {
@@ -127,25 +153,47 @@ public partial class SynthesisService : IHostedService {
     /// <summary>
     /// 客户端心跳：更新 LastHeartbeatAt 告诉服务端"我还在"。
     /// 找不到 job 返回 false（前端据此停止后续心跳）。
-    /// 已进入终态（completed/failed）的 job 也不再响应心跳 —— 它没必要"保活"，
+    /// 已进入终态（completed/partial_failed/failed）的 job 也不再响应心跳 —— 它没必要"保活"，
     /// 后续清理由 CleanupOldJobs（1 小时 TTL）接管。
     /// </summary>
     public bool Heartbeat(string jobId) {
         if (!_jobs.TryGetValue(jobId, out var job)) return false;
-        if (job.Status is "completed" or "failed") return false;
-        job.LastHeartbeatAt = DateTime.UtcNow;
-        return true;
+        lock (job.RenderLock) {
+            if (IsTerminal(job) || job.JobCts.IsCancellationRequested) return false;
+            job.LastHeartbeatAt = DateTime.UtcNow;
+            return true;
+        }
     }
+
+    private static bool IsTerminal(SynthesisJob job) =>
+        job.Status is "completed" or "partial_failed" or "failed";
 
     public bool DeleteJob(string jobId) {
         if (!_jobs.TryRemove(jobId, out var job)) return false;
-        // 取消进行中的准备/渲染。worker 线程检测到后会把状态置为 failed，
-        // 之后文件清理才不会和写入竞争。
-        try { job.JobCts.Cancel(); } catch { /* ignore */ }
-        job.CurrentPhraseCts?.Cancel();
-        CleanupJobOutputArtifacts(jobId, includeMergedOutput: true);
-        TryDeleteFile(job.MidiPath, "uploaded midi cleanup", jobId);
+        job.JobCts.Cancel();
+        Track(Task.Run(() => CleanupAfterRenderAsync(job)));
         return true;
+    }
+
+    private async Task CleanupAfterRenderAsync(SynthesisJob job) {
+        await job.EditLock.WaitAsync();
+        try {
+            Task? render;
+            lock (job.RenderLock) render = job.ActiveRenderTask;
+            if (render != null) {
+                try {
+                    await render.WaitAsync(TimeSpan.FromSeconds(30));
+                } catch (TimeoutException) {
+                    // 推理可能无法立即中断，延迟清理，避免文件在删除后被重新写入。
+                    Log.Warning("任务 {JobId} 退出超时，清理推迟至渲染结束", job.JobId);
+                    await render;
+                }
+            }
+            CleanupJobOutputArtifacts(job.JobId, includeMergedOutput: true);
+            TryDeleteFile(job.MidiPath, "清理上传的 MIDI", job.JobId);
+        } finally {
+            job.EditLock.Release();
+        }
     }
 
     public string SaveUploadedMidi(Stream stream, string fileName) {
@@ -172,14 +220,13 @@ public partial class SynthesisService : IHostedService {
         while (!_cts.IsCancellationRequested) {
             // 带超时 —— 没有新 job 也定期 tick 一下，执行 idle / 过期清理。
             // 5s 和 idle 阈值（20s）匹配：idle 触达后最多再拖 5s 就 kill。
-            _signal.Wait(5_000, _cts.Token);
+            _signal.Wait(5_000);
             _signal.Reset();
 
             while (_queue.TryDequeue(out var jobId)) {
                 if (_cts.IsCancellationRequested) break;
                 if (!_jobs.TryGetValue(jobId, out var job)) continue;
-                var capturedJob = job;
-                Task.Run(() => ProcessJob(capturedJob));
+                lock (job.RenderLock) StartRenderLoop(job, prepare: true);
             }
 
             CleanupOldJobs();
@@ -187,91 +234,79 @@ public partial class SynthesisService : IHostedService {
         }
     }
 
-    private void ProcessJob(SynthesisJob job) {
-        var jobCts = job.JobCts;
-        bool jobSlotAcquired = false;
-        try {
-            // Wait for a job slot so we don't blow past the concurrency cap.
-            try {
-                _jobConcurrency.Wait(jobCts.Token);
-                jobSlotAcquired = true;
-            } catch (OperationCanceledException) {
-                job.Status = "failed";
-                job.Error = "Cancelled.";
-                return;
-            }
+    // 调用者持有 RenderLock，注册任务和发布状态必须同时完成。
+    private void StartRenderLoop(SynthesisJob job, bool prepare) {
+        lock (_activeTasks) {
+            if (_cts.IsCancellationRequested || job.JobCts.IsCancellationRequested) return;
+            var source = CancellationTokenSource.CreateLinkedTokenSource(job.JobCts.Token, _cts.Token);
+            job.RenderLoopCts = source;
+            job.ActiveRenderTask = Track(Task.Run(() => ProcessJob(job, prepare, source)));
+        }
+    }
 
-            try {
-                // 阶段 1: 准备（音素化 + 音高预测）—— 前端弹窗阻塞
+    private void ProcessJob(SynthesisJob job, bool prepare, CancellationTokenSource source) {
+        var token = source.Token;
+        bool acquired = false;
+        try {
+            if (prepare) {
+                _jobConcurrency.Wait(token);
+                acquired = true;
                 job.Status = "preparing";
                 job.Progress = "Loading MIDI...";
-                var (allPhrases, renderer) = PrepareJob(job);
-
-                if (jobCts.IsCancellationRequested) {
-                    job.Status = "failed";
-                    job.Error = "Cancelled.";
-                    return;
+                PrepareJob(job);
+                token.ThrowIfCancellationRequested();
+                lock (job.RenderLock) {
+                    job.RenderedSet.Clear();
+                    job.Status = "rendering";
                 }
-
-                // 阶段 2: 渲染短语 —— 前端可操作，支持优先级
-                job.Status = "rendering";
-                lock (job.RenderLock) { job.RenderedSet.Clear(); }
-                RenderPhrases(job, allPhrases, renderer, jobCts.Token);
-
-                if (jobCts.IsCancellationRequested) {
-                    job.Status = "failed";
-                    job.Error = "Cancelled.";
-                    return;
-                }
-
-                // 检查是否所有 phrase 都失败了。如果是，把整个 job 标记为失败，
-                // 把第一个 phrase 的错误作为 job.Error 冒出来，前端就能走失败路径
-                // 关掉 overlay + 展示错误，而不是看着"completed 0/N"干等着。
-                if (job.Phrases != null && job.Phrases.Count > 0) {
-                    int completed = job.Phrases.Count(p => p.Status == "completed");
-                    int failed = job.Phrases.Count(p => p.Status == "failed");
-                    if (completed == 0 && failed > 0) {
-                        var firstErr = job.Phrases.FirstOrDefault(p => !string.IsNullOrEmpty(p.Error))?.Error
-                            ?? "unknown phrase render error";
-                        job.Status = "failed";
-                        job.Error = $"All {failed} phrase(s) failed to render. First error: {firstErr}";
-                        job.Progress = null;
-                        Log.Error("Job {JobId}: all phrases failed. Aggregated error: {Error}",
-                            job.JobId, job.Error);
-                        return;
-                    }
-                    if (failed > 0) {
-                        Log.Warning("Job {JobId}: {Failed}/{Total} phrase(s) failed but {Completed} succeeded; continuing.",
-                            job.JobId, failed, job.Phrases.Count, completed);
-                    }
-                }
-
-                // 阶段 3: 合并完整 WAV（用于下载）
-                job.Progress = "Writing full WAV...";
-                try {
-                    var fullOutputPath = Path.Combine(_outputDir, $"{job.JobId}.wav");
-                    MergePhrasesToWav(job, fullOutputPath, 44100);
-                    job.OutputPath = fullOutputPath;
-                } catch (Exception ex) {
-                    Log.Warning("Job {JobId}: full WAV merge failed: {Error}", job.JobId, ex.Message);
-                }
-
-                job.Status = "completed";
-                job.Progress = null;
-            } catch (OperationCanceledException) {
-                job.Status = "failed";
-                job.Error = "Cancelled.";
-                Log.Information("Job {JobId} cancelled.", job.JobId);
-            } catch (Exception ex) {
-                Log.Error(ex, "Synthesis job {JobId} failed.", job.JobId);
-                job.Status = "failed";
-                job.Error = ex.Message;
-                job.Progress = null;
             }
+            RenderPhrases(job, job.AllPhrases!, job.Renderer!, token);
+        } catch (OperationCanceledException) when (token.IsCancellationRequested) {
+            Finish(job, "failed", "任务已取消");
+        } catch (Exception ex) {
+            Log.Error(ex, "任务 {JobId} 合成失败", job.JobId);
+            Finish(job, "failed", ex.Message);
         } finally {
-            if (jobSlotAcquired) {
-                try { _jobConcurrency.Release(); } catch { /* ignore */ }
+            if (acquired) _jobConcurrency.Release();
+            lock (job.RenderLock) {
+                if (job.RenderLoopCts == source) {
+                    job.RenderLoopCts = null;
+                    job.CurrentPhraseQuietGate.Set();
+                }
             }
+            source.Dispose();
+        }
+    }
+
+    private static void Finish(SynthesisJob job, string status, string? error, string? output = null) {
+        lock (job.RenderLock) {
+            job.OutputPath = output;
+            job.Error = error;
+            job.Progress = null;
+            job.CompletedAt = DateTime.UtcNow;
+            job.Status = status;
+        }
+    }
+
+    internal void CompleteRender(SynthesisJob job) {
+        var phrases = job.Phrases;
+        var completed = phrases?.Count(p => p.Status == "completed") ?? 0;
+        if (completed == 0) {
+            Finish(job, "failed", phrases?.FirstOrDefault(p => p.Error != null)?.Error ?? "没有成功渲染的短语");
+            return;
+        }
+        if (completed != phrases!.Count || completed != (job.AllPhrases?.Count ?? phrases.Count)) {
+            Finish(job, "partial_failed", $"仅成功渲染 {completed} 个短语，无法生成完整音频");
+            return;
+        }
+        job.Progress = "正在合并音频...";
+        var path = Path.Combine(_outputDir, $"{job.JobId}.wav");
+        try {
+            MergePhrasesToWav(job, path, job.SampleRate);
+            Finish(job, "completed", null, path);
+        } catch (Exception ex) {
+            Log.Warning(ex, "任务 {JobId} 合并失败", job.JobId);
+            Finish(job, "partial_failed", ex.Message);
         }
     }
 
@@ -360,7 +395,7 @@ public partial class SynthesisService : IHostedService {
         try {
             var config = Yaml.DefaultDeserializer.Deserialize<OpenUtau.Core.DiffSinger.DsVocoderConfig>(
                 File.ReadAllText(yamlPath, Encoding.UTF8));
-            var modelPath = OpenUtau.Core.DiffSinger.DiffSingerUtils.ResolvePath(dir, config.model);
+            var modelPath = OpenUtau.Core.DiffSinger.DiffSingerUtils.ResolvePathWithinRoot(dir, config.model, dir);
             return File.Exists(modelPath);
         } catch {
             return false;
@@ -609,32 +644,52 @@ public partial class SynthesisService : IHostedService {
         job.Progress = previousProgress;
     }
 
-    private static void TransitionToBackgroundRenderPhase(SynthesisJob job, int affectedCount, int totalPhrases) {
-        job.Status = "rendering";
-        job.Progress = affectedCount > 0
-            ? $"Rendering affected phrases (0/{affectedCount})..."
-            : (totalPhrases > 0 ? $"Rendering phrase 0/{totalPhrases}..." : "Rendering...");
+    internal void TransitionToBackgroundRenderPhase(SynthesisJob job, int affectedCount, int totalPhrases) {
+        lock (job.RenderLock) {
+            job.LastHeartbeatAt = DateTime.UtcNow;
+            job.Revision++;
+            job.CompletedAt = null;
+            job.OutputPath = null;
+            job.Error = null;
+            job.Status = "rendering";
+            job.Progress = $"正在渲染短语（0/{(affectedCount > 0 ? affectedCount : totalPhrases)}）";
+            // 已暂停的循环仍绑定任务和服务令牌，开门后继续处理本次修改。
+            if (job.RenderLoopCts == null) StartRenderLoop(job, prepare: false);
+        }
     }
 
-    private static bool PauseRenderLoopAndAwaitQuietPhrase(SynthesisJob job, string waitProgress, int timeoutMs = 15000) {
-        job.RenderGate.Reset();
-        var currentPhraseCts = job.CurrentPhraseCts;
-        if (currentPhraseCts == null) {
-            return true;
+    private static bool PauseRenderLoopAndAwaitQuietPhrase(SynthesisJob job, int timeoutMs) {
+        lock (job.RenderLock) {
+            job.RenderGate.Reset();
+            job.CurrentPhraseCts?.Cancel();
         }
+        return job.CurrentPhraseQuietGate.Wait(timeoutMs);
+    }
 
-        job.Progress = waitProgress;
-        var stopwatch = Stopwatch.StartNew();
-        currentPhraseCts.Cancel();
-        bool quiet = job.CurrentPhraseQuietGate.Wait(TimeSpan.FromMilliseconds(timeoutMs));
-        stopwatch.Stop();
+    private sealed class EditScope(SynthesisJob job) : IDisposable {
+        public readonly TaskCompletionSource Finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        if (quiet) {
-            Log.Information("Job {JobId}: active phrase render yielded in {ElapsedMs}ms.", job.JobId, stopwatch.ElapsedMilliseconds);
-        } else {
-            Log.Warning("Job {JobId}: active phrase render did not yield within {TimeoutMs}ms; continuing with edit preparation.", job.JobId, timeoutMs);
+        public void Dispose() {
+            job.RenderGate.Set();
+            job.EditLock.Release();
+            Finished.TrySetResult();
         }
-        return quiet;
+    }
+
+    internal IDisposable BeginEdit(SynthesisJob job, int timeoutMs = 15000) {
+        job.EditLock.Wait();
+        var scope = new EditScope(job);
+        Track(scope.Finished.Task);
+        try {
+            if (job.Status is "queued" or "preparing" || !PauseRenderLoopAndAwaitQuietPhrase(job, timeoutMs))
+                throw new EditNotesRejectedException("当前任务正在渲染中，请稍后重试");
+            if (_cts.IsCancellationRequested || job.JobCts.IsCancellationRequested)
+                throw new EditNotesRejectedException("任务已取消");
+            return scope;
+        } catch {
+            scope.Dispose();
+            throw;
+        }
     }
 
     private string GetPhraseOutputPath(string jobId, int phraseIndex) {
@@ -704,33 +759,31 @@ public partial class SynthesisService : IHostedService {
     /// </summary>
     private void RenderPhrases(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer, CancellationToken jobToken = default) {
         while (true) {
-            if (_cts.IsCancellationRequested || jobToken.IsCancellationRequested) break;
-
-            // edit 进来时会关门暂停，处理完再开门
-            job.RenderGate.Wait();
-
+            job.RenderGate.Wait(jobToken);
             int nextIndex;
             int total;
             List<RenderPhrase> currentPhrases;
+            using var phraseCts = CancellationTokenSource.CreateLinkedTokenSource(jobToken);
             lock (job.RenderLock) {
+                // 等待开门和取得锁之间可能发生编辑，必须重新检查。
+                if (!job.RenderGate.IsSet) continue;
+                jobToken.ThrowIfCancellationRequested();
+                job.CurrentPhraseQuietGate.Reset();
                 currentPhrases = job.AllPhrases ?? allPhrases;
                 total = currentPhrases.Count;
-                if (job.RenderedSet.Count >= total) break;
                 nextIndex = PickNextPhrase(job, total, job.RenderedSet);
+                if (nextIndex >= 0) {
+                    job.CurrentPhraseCts = phraseCts;
+                    job.RenderedSet.Add(nextIndex);
+                    job.Phrases![nextIndex].Status = "rendering";
+                    job.Phrases[nextIndex].Error = null;
+                    job.Progress = $"Rendering phrase {job.RenderedSet.Count}/{total}...";
+                }
             }
-            if (nextIndex < 0) break;
-
-            lock (job.RenderLock) {
-                job.RenderedSet.Add(nextIndex);
-                if (nextIndex < job.Phrases!.Count)
-                    job.Phrases[nextIndex].Status = "rendering";
-                job.Progress = $"Rendering phrase {job.RenderedSet.Count}/{total}...";
+            if (nextIndex < 0) {
+                CompleteRender(job);
+                return;
             }
-
-            // 为这个 phrase 创建独立的 CTS，edit 可以 Cancel 它来中断
-            var phraseCts = new CancellationTokenSource();
-            job.CurrentPhraseQuietGate.Reset();
-            job.CurrentPhraseCts = phraseCts;
 
             try {
                 var phrase = currentPhrases[nextIndex];
@@ -752,10 +805,6 @@ public partial class SynthesisService : IHostedService {
                 } finally {
                     if (renderSlotAcquired) {
                         try { _renderConcurrency.Release(); } catch { /* ignore */ }
-                    }
-                    job.CurrentPhraseQuietGate.Set();
-                    if (job.CurrentPhraseCts == phraseCts) {
-                        job.CurrentPhraseCts = null;
                     }
                 }
 
@@ -813,9 +862,9 @@ public partial class SynthesisService : IHostedService {
                     }
                 }
             } finally {
-                job.CurrentPhraseQuietGate.Set();
-                if (job.CurrentPhraseCts == phraseCts) {
+                lock (job.RenderLock) {
                     job.CurrentPhraseCts = null;
+                    job.CurrentPhraseQuietGate.Set();
                 }
             }
         }
@@ -861,7 +910,7 @@ public partial class SynthesisService : IHostedService {
     /// 将所有已完成的短语按时间位置混合为完整 WAV
     /// </summary>
     private void MergePhrasesToWav(SynthesisJob job, string outputPath, int sampleRate) {
-        if (job.Phrases == null || job.Phrases.Count == 0) return;
+        if (job.Phrases == null || job.Phrases.Count == 0) throw new InvalidDataException("没有可合并的短语");
 
         // 计算总长度
         double maxEndMs = 0;
@@ -875,8 +924,8 @@ public partial class SynthesisService : IHostedService {
 
         // 逐短语读取并混合
         foreach (var phraseJob in job.Phrases) {
-            if (phraseJob.Status != "completed" || phraseJob.OutputPath == null) continue;
-            if (!File.Exists(phraseJob.OutputPath)) continue;
+            if (phraseJob.Status != "completed" || !File.Exists(phraseJob.OutputPath))
+                throw new InvalidDataException($"缺少短语 {phraseJob.Index} 的音频");
 
             using var reader = new WaveFileReader(phraseJob.OutputPath);
             var provider = reader.ToSampleProvider();
@@ -892,7 +941,13 @@ public partial class SynthesisService : IHostedService {
             }
         }
 
-        WriteSamplesToWav(outputPath, mixBuffer, sampleRate);
+        var tmp = $"{outputPath}.{Guid.NewGuid():N}.tmp";
+        try {
+            WriteSamplesToWav(tmp, mixBuffer, sampleRate);
+            File.Move(tmp, outputPath, overwrite: true);
+        } finally {
+            TryDeleteFile(tmp, "清理合并临时文件", job.JobId);
+        }
     }
 
     /// <summary>
@@ -1253,6 +1308,7 @@ public partial class SynthesisService : IHostedService {
     /// 接收前端的 PITD 偏移数据，写入 UCurve，重新 Validate 并重渲染受影响的短语
     /// </summary>
     public void ApplyPitchDeviationAndRerender(SynthesisJob job, Dictionary<int, int> deviation, out List<int> affectedOut) {
+        using var editScope = BeginEdit(job);
         affectedOut = new List<int>();
         if (job.Project == null || job.VoiceParts == null || job.AllPhrases == null || job.Renderer == null) {
             Log.Warning("Job {JobId}: no render context for pitch re-render.", job.JobId);
@@ -1263,7 +1319,6 @@ public partial class SynthesisService : IHostedService {
         string? previousProgress = job.Progress;
         bool phaseStateResolved = false;
         EnterInteractivePreparationPhase(job, "Waiting for current render to yield...");
-        PauseRenderLoopAndAwaitQuietPhrase(job, "Waiting for current render to yield...");
 
         try {
             var project = job.Project;
@@ -1334,41 +1389,12 @@ public partial class SynthesisService : IHostedService {
                 job.PriorityPhraseIndex = affectedIndices.Min();
             }
 
-            bool shouldStartDetachedRender = previousStatus == "completed" || previousStatus == "ready";
             TransitionToBackgroundRenderPhase(job, affectedIndices.Count, allPhrases.Count);
             phaseStateResolved = true;
-
-            // 如果初次渲染已结束，启动新的渲染循环
-            if (shouldStartDetachedRender) {
-                var currentPhrases = allPhrases;
-                var currentRenderer = job.Renderer;
-                Task.Run(() => {
-                    try {
-                        RenderPhrases(job, currentPhrases, currentRenderer!);
-                        lock (job.RenderLock) {
-                            if (job.RenderedSet.Count >= (job.AllPhrases?.Count ?? 0)) {
-                                try {
-                                    var fullOutputPath = Path.Combine(_outputDir, $"{job.JobId}.wav");
-                                    MergePhrasesToWav(job, fullOutputPath, 44100);
-                                    job.OutputPath = fullOutputPath;
-                                } catch (Exception ex) {
-                                    Log.Warning("Job {JobId}: full WAV merge after pitch edit failed: {Error}", job.JobId, ex.Message);
-                                }
-                                job.Status = "completed";
-                                job.Progress = null;
-                            }
-                        }
-                    } catch (Exception ex) {
-                        Log.Error(ex, "Job {JobId}: re-render after pitch edit failed.", job.JobId);
-                    }
-                });
-            }
-
         } finally {
             if (!phaseStateResolved) {
                 RestoreInteractivePhaseState(job, previousStatus, previousProgress);
             }
-            job.RenderGate.Set();
         }
     }
 
@@ -1377,6 +1403,7 @@ public partial class SynthesisService : IHostedService {
     /// 只对受影响的短语重新音高预测+渲染。PITD 曲线保留不动。
     /// </summary>
     public void ApplyNoteParamsAndRerender(SynthesisJob job, List<NoteParamsEdit> updates, out List<int> affectedOut) {
+        using var editScope = BeginEdit(job);
         affectedOut = new List<int>();
         if (job.Project == null || job.VoiceParts == null || job.AllPhrases == null || job.Renderer == null) {
             Log.Warning("Job {JobId}: no render context for note-params re-render.", job.JobId);
@@ -1387,7 +1414,6 @@ public partial class SynthesisService : IHostedService {
         string? previousProgress = job.Progress;
         bool phaseStateResolved = false;
         EnterInteractivePreparationPhase(job, "Waiting for current render to yield...");
-        PauseRenderLoopAndAwaitQuietPhrase(job, "Waiting for current render to yield...");
 
         try {
             var project = job.Project;
@@ -1424,39 +1450,12 @@ public partial class SynthesisService : IHostedService {
                 job.PriorityPhraseIndex = affectedIndices.Min();
             }
 
-            bool shouldStartDetachedRender = previousStatus == "completed" || previousStatus == "ready";
             TransitionToBackgroundRenderPhase(job, affectedIndices.Count, allPhrases.Count);
             phaseStateResolved = true;
-
-            if (shouldStartDetachedRender) {
-                var currentPhrases = allPhrases;
-                var currentRenderer = job.Renderer;
-                Task.Run(() => {
-                    try {
-                        RenderPhrases(job, currentPhrases, currentRenderer!);
-                        lock (job.RenderLock) {
-                            if (job.RenderedSet.Count >= (job.AllPhrases?.Count ?? 0)) {
-                                try {
-                                    var fullOutputPath = Path.Combine(_outputDir, $"{job.JobId}.wav");
-                                    MergePhrasesToWav(job, fullOutputPath, 44100);
-                                    job.OutputPath = fullOutputPath;
-                                } catch (Exception ex) {
-                                    Log.Warning("Job {JobId}: full WAV merge after note-params edit failed: {Error}", job.JobId, ex.Message);
-                                }
-                                job.Status = "completed";
-                                job.Progress = null;
-                            }
-                        }
-                    } catch (Exception ex) {
-                        Log.Error(ex, "Job {JobId}: re-render after note-params edit failed.", job.JobId);
-                    }
-                });
-            }
         } finally {
             if (!phaseStateResolved) {
                 RestoreInteractivePhaseState(job, previousStatus, previousProgress);
             }
-            job.RenderGate.Set();
         }
     }
 
@@ -1471,6 +1470,7 @@ public partial class SynthesisService : IHostedService {
     }
 
     private void ApplyNoteEditsInner(SynthesisJob job, List<NoteEdit> edits, out List<int> affectedOut) {
+        using var editScope = BeginEdit(job);
         affectedOut = new List<int>();
         if (job.Project == null || job.VoiceParts == null || job.Renderer == null) {
             Log.Warning("Job {JobId}: no render context for note edit.", job.JobId);
@@ -1481,7 +1481,6 @@ public partial class SynthesisService : IHostedService {
         string? previousProgress = job.Progress;
         bool phaseStateResolved = false;
         EnterInteractivePreparationPhase(job, "Waiting for current render to yield...");
-        PauseRenderLoopAndAwaitQuietPhrase(job, "Waiting for current render to yield...");
         Log.Information("[edit-notes] paused render loop and interrupted current phrase.");
 
         try {  // finally 里开门，确保异常时也恢复
@@ -1728,42 +1727,8 @@ public partial class SynthesisService : IHostedService {
         ExtractPitchCurve(job, voiceParts);
         // 只返回真正因编辑而受影响的 indices 给前端（不包含孤儿 phrase）
         affectedOut = pitchPredictionIndices;
-        bool shouldStartDetachedRender = previousStatus == "completed" || previousStatus == "ready";
         TransitionToBackgroundRenderPhase(job, affectedIndices.Count, allPhrases.Count);
         phaseStateResolved = true;
-
-        // 不再自己 Task.Run 渲染——通过上面的 RenderedSet.Remove，
-        // 正在运行的 RenderPhrases 循环会自动拾起这些 phrase 并按优先级渲染。
-        // 如果初次渲染已完成（job.Status == "completed"），需要将 job 状态
-        // 改回 "rendering" 让 RenderPhrases 重新进入循环。
-        if (shouldStartDetachedRender) {
-            // 初次渲染已结束，RenderPhrases 循环已退出。
-            // 需要启动一个新的渲染循环来处理受影响的 phrase。
-            var currentPhrases = allPhrases;
-            var currentRenderer = job.Renderer;
-            Task.Run(() => {
-                try {
-                    RenderPhrases(job, currentPhrases, currentRenderer!);
-                    // 渲染完毕后检查是否所有 phrase 都完成了
-                    lock (job.RenderLock) {
-                        if (job.RenderedSet.Count >= (job.AllPhrases?.Count ?? 0)) {
-                            // 重新合并完整 WAV
-                            try {
-                                var fullOutputPath = Path.Combine(_outputDir, $"{job.JobId}.wav");
-                                MergePhrasesToWav(job, fullOutputPath, 44100);
-                                job.OutputPath = fullOutputPath;
-                            } catch (Exception ex) {
-                                Log.Warning("Job {JobId}: full WAV merge after edit failed: {Error}", job.JobId, ex.Message);
-                            }
-                            job.Status = "completed";
-                            job.Progress = null;
-                        }
-                    }
-                } catch (Exception ex) {
-                    Log.Error(ex, "Job {JobId}: re-render after edit failed.", job.JobId);
-                }
-            });
-        }
 
         Log.Information("Job {JobId}: note edit applied, {Affected}/{Total} phrases will be re-rendered by RenderPhrases loop.",
             job.JobId, affectedIndices.Count, allPhrases.Count);
@@ -1772,9 +1737,6 @@ public partial class SynthesisService : IHostedService {
             if (!phaseStateResolved) {
                 RestoreInteractivePhaseState(job, previousStatus, previousProgress);
             }
-            // === 开门：恢复渲染循环 ===
-            job.RenderGate.Set();
-            Log.Information("[edit-notes] render loop resumed.");
         }
     }
 
@@ -1866,31 +1828,25 @@ public partial class SynthesisService : IHostedService {
 
     private void CleanupOldJobs() {
         var cutoff = DateTime.UtcNow.AddHours(-1);
-        var expired = _jobs.Where(kv => kv.Value.CreatedAt < cutoff
-            && kv.Value.Status is "completed" or "failed").ToList();
-        foreach (var kv in expired) {
-            DeleteJob(kv.Key);
-        }
+        DeleteMatchingJobs(job => IsTerminal(job) && (job.CompletedAt ?? job.CreatedAt) < cutoff);
     }
 
-    /// <summary>
-    /// 取消客户端已经断线（心跳超时）的活跃 job，释放 GPU / CPU。
-    /// 活跃定义 = 非 completed / failed。
-    /// _jobIdleTimeoutSeconds ≤ 0 时禁用（本地调试方便）。
-    /// </summary>
     private void CancelIdleJobs() {
         if (_jobIdleTimeoutSeconds <= 0) return;
         var threshold = DateTime.UtcNow.AddSeconds(-_jobIdleTimeoutSeconds);
-        var stale = _jobs
-            .Where(kv => kv.Value.Status is not "completed" and not "failed"
-                && kv.Value.LastHeartbeatAt < threshold)
-            .ToList();
-        foreach (var kv in stale) {
-            var age = (DateTime.UtcNow - kv.Value.LastHeartbeatAt).TotalSeconds;
-            Log.Information(
-                "Idle job cancelled (no heartbeat). jobId={JobId}, status={Status}, sinceLastHeartbeatSec={Age:F1}",
-                kv.Key, kv.Value.Status, age);
-            DeleteJob(kv.Key);
+        DeleteMatchingJobs(job => !IsTerminal(job) && job.LastHeartbeatAt < threshold);
+    }
+
+    private void DeleteMatchingJobs(Func<SynthesisJob, bool> matches) {
+        foreach (var job in _jobs.Values) {
+            if (!job.EditLock.Wait(0)) continue;
+            try {
+                lock (job.RenderLock) {
+                    if (matches(job)) DeleteJob(job.JobId);
+                }
+            } finally {
+                job.EditLock.Release();
+            }
         }
     }
 

@@ -396,13 +396,14 @@ namespace OpenUtau.Core.DiffSinger {
                 }
             }
             Onnx.VerifyInputNames(acousticModel, acousticInputs);
-            List<NamedOnnxValue> acousticOutputs;
+            IDisposableReadOnlyCollection<DisposableNamedOnnxValue> acousticResult;
             lock(acousticModel){
                 if(cancellation.IsCancellationRequested) {
                     return null;
                 }
-                acousticOutputs = acousticModel.Run(acousticInputs).Cast<NamedOnnxValue>().ToList();
+                acousticResult = acousticModel.Run(acousticInputs);
             }
+            using var acousticOutputs = acousticResult;
             Tensor<float> mel;
             //mel transforms for different mel base
             if (vocoder.mel_base != singer.dsConfig.mel_base) {
@@ -431,13 +432,14 @@ namespace OpenUtau.Core.DiffSinger {
             var vocoderInputs = new List<NamedOnnxValue>();
             vocoderInputs.Add(NamedOnnxValue.CreateFromTensor("mel", mel));
             vocoderInputs.Add(NamedOnnxValue.CreateFromTensor("f0",f0Tensor));
-            List<NamedOnnxValue> vocoderOutputs;
+            IDisposableReadOnlyCollection<DisposableNamedOnnxValue> vocoderResult;
             lock(vocoder){
                 if(cancellation.IsCancellationRequested) {
                     return null;
                 }
-                vocoderOutputs = vocoder.session.Run(vocoderInputs).Cast<NamedOnnxValue>().ToList();
+                vocoderResult = vocoder.session.Run(vocoderInputs);
             }
+            using var vocoderOutputs = vocoderResult;
             Tensor<float> samplesTensor = vocoderOutputs.First().AsTensor<float>();
             //Check the size of samplesTensor
             int[] expectedShape = new int[] { 1, -1 };

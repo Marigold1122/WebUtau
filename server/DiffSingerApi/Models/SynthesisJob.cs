@@ -8,10 +8,18 @@ public class SynthesisJob {
     public string MidiPath { get; set; } = string.Empty;
     public string SingerId { get; set; } = string.Empty;
     public string DefaultLanguageCode { get; set; } = "ZH";
-    public string Status { get; set; } = "queued"; // queued | preparing | rendering | completed | failed
+    public string Status { get; set; } = "queued"; // queued | preparing | rendering | completed | partial_failed | failed
     public string? Progress { get; set; }
     public string? OutputPath { get; set; }
     public string? Error { get; set; }
+    public long Revision { get; set; }
+    public DateTime? CompletedAt { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public SemaphoreSlim EditLock { get; } = new(1, 1);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Task? ActiveRenderTask { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public CancellationTokenSource? RenderLoopCts { get; set; }
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     /// <summary>
     /// 客户端最近一次心跳的时间（UTC）。用于服务端 idle TTL：

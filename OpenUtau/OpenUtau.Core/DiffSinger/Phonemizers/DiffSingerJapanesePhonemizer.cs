@@ -220,7 +220,7 @@ namespace OpenUtau.Core.DiffSinger {
                     return new HashSet<string>(StringComparer.Ordinal);
                 }
 
-                var phonemesPath = DiffSingerUtils.ResolvePath(rootPath, config.phonemes);
+                var phonemesPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, config.phonemes, singerLocation ?? rootPath);
                 if (!File.Exists(phonemesPath)) {
                     return new HashSet<string>(StringComparer.Ordinal);
                 }

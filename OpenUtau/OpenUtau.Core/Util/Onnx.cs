@@ -30,7 +30,27 @@ namespace OpenUtau.Core {
         }
 #endif
 
+        public static bool TryValidateCuda(int deviceId, out string? error) {
+#if ONNX_CUDA
+            try {
+                using var opts = new SessionOptions();
+                opts.AppendExecutionProvider_CUDA(deviceId);
+                error = null;
+                return true;
+            } catch (Exception ex) {
+                error = $"CUDA 设备 {deviceId} 初始化失败，{ex.Message}";
+                return false;
+            }
+#else
+            error = "当前构建未启用 CUDA";
+            return false;
+#endif
+        }
+
         public static List<string> getRunnerOptions() {
+#if ONNX_CUDA
+            if (OS.IsLinux()) return new List<string> { "CPU", "CUDA" };
+#endif
             if (OS.IsWindows()) {
                 return new List<string> {
                 "CPU",

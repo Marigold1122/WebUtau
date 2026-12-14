@@ -23,12 +23,12 @@ namespace OpenUtau.Core.DiffSinger {
         public override string Version => voicebank.Version;
         public override string OtherInfo => voicebank.OtherInfo;
         public override IList<string> Errors => errors;
-        public override string Avatar => voicebank.Image == null ? null : Path.Combine(Location, voicebank.Image);
+        public override string Avatar => voicebank.Image == null ? null : DiffSingerUtils.ResolvePathWithinRoot(Location, voicebank.Image, Location);
         public override byte[] AvatarData => avatarData;
-        public override string Portrait => voicebank.Portrait == null ? null : Path.Combine(Location, voicebank.Portrait);
+        public override string Portrait => voicebank.Portrait == null ? null : DiffSingerUtils.ResolvePathWithinRoot(Location, voicebank.Portrait, Location);
         public override float PortraitOpacity => voicebank.PortraitOpacity;
         public override int PortraitHeight => voicebank.PortraitHeight;
-        public override string Sample => voicebank.Sample == null ? null : Path.Combine(Location, voicebank.Sample);
+        public override string Sample => voicebank.Sample == null ? null : DiffSingerUtils.ResolvePathWithinRoot(Location, voicebank.Sample, Location);
         public override string DefaultPhonemizer => voicebank.DefaultPhonemizer;
         public override Encoding TextFileEncoding => voicebank.TextFileEncoding;
         public override IList<USubbank> Subbanks => subbanks;
@@ -84,7 +84,7 @@ namespace OpenUtau.Core.DiffSinger {
 
             //Load diffsinger config of a voicebank
             acousticRootPath = DiffSingerUtils.AcousticRoot(Location);
-            string configPath = DiffSingerUtils.ResolvePath(acousticRootPath, "dsconfig.yaml");
+            string configPath = DiffSingerUtils.ResolvePathWithinRoot(acousticRootPath, "dsconfig.yaml", Location);
             if(configPath != null && File.Exists(configPath)){
                 try {
                     dsConfig = Core.Yaml.DefaultDeserializer.Deserialize<DsConfig>(
@@ -99,7 +99,7 @@ namespace OpenUtau.Core.DiffSinger {
             }
 
             //Load phoneme list
-            string phonemesPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.phonemes);
+            string phonemesPath = DiffSingerUtils.ResolvePathWithinRoot(acousticRootPath, dsConfig.phonemes, Location);
             if(phonemesPath != null && File.Exists(phonemesPath)){
                 try {
                     phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
@@ -116,7 +116,7 @@ namespace OpenUtau.Core.DiffSinger {
                 if(dsConfig.languages == null){
                     Log.Error("\"languages\" field is not specified in dsconfig.yaml");
                 } else {
-                var langIdPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePathWithinRoot(acousticRootPath, dsConfig.languages, Location);
                     try {
                         languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                     } catch (Exception e) {
@@ -170,7 +170,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (acousticSession is not null) return acousticSession;
             lock (lazyInitLock) {
                 if (acousticSession is null) {
-                    var acousticPath = DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.acoustic);
+                    var acousticPath = DiffSingerUtils.ResolvePathWithinRoot(acousticRootPath, dsConfig.acoustic, Location);
                     var acousticBytes = File.ReadAllBytes(acousticPath);
                     acousticHash = XXH64.DigestOf(acousticBytes);
                     acousticSession = Onnx.getInferenceSession(acousticBytes);
@@ -186,12 +186,14 @@ namespace OpenUtau.Core.DiffSinger {
                     var roots = new[] { Location, acousticRootPath }.Distinct();
                     var names = new[] { "dsvocoder", dsConfig.vocoder };
                     var directory = names.Where(name => !string.IsNullOrEmpty(name))
-                        .SelectMany(name => roots.Select(root => DiffSingerUtils.ResolvePath(root, name)))
+                        .SelectMany(name => roots
+                            .Where(root => root == acousticRootPath || !name.Replace('\\', '/').Split('/').Contains(".."))
+                            .Select(root => DiffSingerUtils.ResolvePathWithinRoot(root, name, Location)))
                         .FirstOrDefault(dir => File.Exists(Path.Combine(dir, "vocoder.yaml")));
                     if (directory == null && string.IsNullOrEmpty(dsConfig.vocoder)) {
                         throw new FileNotFoundException($"声库 {Location} 未提供内置声码器，也未配置 vocoder");
                     }
-                    vocoder = new DsVocoder(directory ?? dsConfig.vocoder);
+                    vocoder = directory == null ? new DsVocoder(dsConfig.vocoder) : new DsVocoder(directory, Location);
                 }
                 return vocoder;
             }
@@ -211,7 +213,7 @@ namespace OpenUtau.Core.DiffSinger {
             if (speakerEmbedManager is not null) return speakerEmbedManager;
             lock (lazyInitLock) {
                 if (speakerEmbedManager is null) {
-                    speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, acousticRootPath);
+                    speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, acousticRootPath, Location);
                 }
                 return speakerEmbedManager;
             }
@@ -230,7 +232,7 @@ namespace OpenUtau.Core.DiffSinger {
         public int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by acoustic model. Please check {DiffSingerUtils.ResolvePath(acousticRootPath, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by acoustic model. Please check {DiffSingerUtils.ResolvePathWithinRoot(acousticRootPath, dsConfig.phonemes, Location)}");
             }
             return token;
         }

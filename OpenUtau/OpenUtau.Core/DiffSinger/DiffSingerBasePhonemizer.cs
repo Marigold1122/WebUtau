@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using K4os.Hash.xxHash;
@@ -19,12 +20,34 @@ namespace OpenUtau.Core.DiffSinger
         DsConfig dsConfig;
         Dictionary<string, int>languageIds = new Dictionary<string, int>();
         string rootPath;
-        string? singerLocation;
+        protected string? singerLocation { get; private set; }
         float frameMs;
         ulong linguisticHash;
         ulong durationHash;
-        InferenceSession linguisticModel;
-        InferenceSession durationModel;
+        private sealed class SharedOnnxSession(byte[] model) {
+            public readonly InferenceSession Session = new(model);
+            public readonly object Lock = new();
+        }
+
+        private static readonly ConcurrentDictionary<string, Lazy<SharedOnnxSession>> sessions =
+            new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+
+        private static SharedOnnxSession LoadSharedSession(string path, out ulong hash) {
+            var bytes = File.ReadAllBytes(path);
+            hash = XXH64.DigestOf(bytes);
+            var key = Path.GetFullPath(path) + ":" + hash;
+            var lazy = sessions.GetOrAdd(key, _ => new Lazy<SharedOnnxSession>(() => new(bytes)));
+            try {
+                return lazy.Value;
+            } catch {
+                // 只移除本次失败的实例，让后续请求可以重试。
+                sessions.TryRemove(new KeyValuePair<string, Lazy<SharedOnnxSession>>(key, lazy));
+                throw;
+            }
+        }
+
+        SharedOnnxSession linguisticModel;
+        SharedOnnxSession durationModel;
         IG2p g2p;
         Dictionary<string, int> phonemeTokens;
         DiffSingerSpeakerEmbedManager speakerEmbedManager;
@@ -65,7 +88,7 @@ namespace OpenUtau.Core.DiffSinger
                 rootPath = DiffSingerUtils.AcousticRoot(singer.Location);
             }
             //Load Config
-            var configPath = DiffSingerUtils.ResolvePath(rootPath, "dsconfig.yaml");
+            var configPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, "dsconfig.yaml", singerLocation ?? rootPath);
             try {
                 var configTxt = File.ReadAllText(configPath);
                 dsConfig = Yaml.DefaultDeserializer.Deserialize<DsConfig>(configTxt);
@@ -79,7 +102,7 @@ namespace OpenUtau.Core.DiffSinger
                     Log.Error("\"languages\" field is not specified in dsconfig.yaml");
                     return false;
                 }
-                var langIdPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.languages, singerLocation ?? rootPath);
                 try {
                     languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                 } catch (Exception e) {
@@ -95,7 +118,7 @@ namespace OpenUtau.Core.DiffSinger
                 Log.Error("\"phonemes\" field is not specified in dsconfig.yaml");
                 return false;
             }
-            string phonemesPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes);
+            string phonemesPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.phonemes, singerLocation ?? rootPath);
             try {
                 phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
             } catch (Exception e) {
@@ -107,11 +130,9 @@ namespace OpenUtau.Core.DiffSinger
                 Log.Error("\"linguistic\" field is not specified in dsconfig.yaml");
                 return false;
             }
-            var linguisticModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.linguistic);
+            var linguisticModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.linguistic, singerLocation ?? rootPath);
             try {
-                var linguisticModelBytes = File.ReadAllBytes(linguisticModelPath);
-                linguisticHash = XXH64.DigestOf(linguisticModelBytes);
-                linguisticModel = new InferenceSession(linguisticModelBytes);
+                linguisticModel = LoadSharedSession(linguisticModelPath, out linguisticHash);
             } catch (Exception e) {
                 Log.Error(e, $"failed to load linguistic model from {linguisticModelPath}");
                 return false;
@@ -120,11 +141,9 @@ namespace OpenUtau.Core.DiffSinger
                 Log.Error("\"dur\" field is not specified in dsconfig.yaml");
                 return false;
             }
-            var durationModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.dur);
+            var durationModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.dur, singerLocation ?? rootPath);
             try {
-                var durationModelBytes = File.ReadAllBytes(durationModelPath);
-                durationHash = XXH64.DigestOf(durationModelBytes);
-                durationModel = new InferenceSession(durationModelBytes);
+                durationModel = LoadSharedSession(durationModelPath, out durationHash);
             } catch (Exception e) {
                 Log.Error(e, $"failed to load duration model from {durationModelPath}");
                 return false;
@@ -298,7 +317,7 @@ namespace OpenUtau.Core.DiffSinger
         
         public DiffSingerSpeakerEmbedManager getSpeakerEmbedManager(){
             if(speakerEmbedManager is null) {
-                speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, rootPath);
+                speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, rootPath, singerLocation ?? rootPath);
             }
             return speakerEmbedManager;
         }
@@ -306,7 +325,7 @@ namespace OpenUtau.Core.DiffSinger
         int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by timing model. Please check {DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by timing model. Please check {DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.phonemes, singerLocation ?? rootPath)}");
             }
             return token;
         }
@@ -376,16 +395,14 @@ namespace OpenUtau.Core.DiffSinger
                     .Reshape(new int[] { 1, langIdByPhone.Length });
                 linguisticInputs.Add(NamedOnnxValue.CreateFromTensor("languages", langIdTensor));
             }
-            Onnx.VerifyInputNames(linguisticModel, linguisticInputs);
-            var linguisticOutputs = linguisticModel.Run(linguisticInputs).Cast<NamedOnnxValue>().ToList();
-            Tensor<float> encoder_out = linguisticOutputs
-                .Where(o => o.Name == "encoder_out")
-                .First()
-                .AsTensor<float>();
-            Tensor<bool> x_masks = linguisticOutputs
-                .Where(o => o.Name == "x_masks")
-                .First()
-                .AsTensor<bool>();
+            Tensor<float> encoder_out;
+            Tensor<bool> x_masks;
+            lock (linguisticModel.Lock) {
+                Onnx.VerifyInputNames(linguisticModel.Session, linguisticInputs);
+                using var outputs = linguisticModel.Session.Run(linguisticInputs);
+                encoder_out = outputs.First(o => o.Name == "encoder_out").AsTensor<float>().Clone();
+                x_masks = outputs.First(o => o.Name == "x_masks").AsTensor<bool>().Clone();
+            }
             //Duration Predictor
             var ph_midi = phrasePhonemes
                 .SelectMany(n=>Enumerable.Repeat((Int64)n.Tone, n.Phonemes.Count))
@@ -408,14 +425,17 @@ namespace OpenUtau.Core.DiffSinger
                 durationInputs.Add(NamedOnnxValue.CreateFromTensor("spk_embed", spkEmbedTensor));
             }
             bool feedWordInputs = string.Equals(dsConfig.dur_type, "rel", StringComparison.OrdinalIgnoreCase) ||
-                (string.IsNullOrEmpty(dsConfig.dur_type) && durationModel.InputMetadata.ContainsKey("word_div"));
+                (string.IsNullOrEmpty(dsConfig.dur_type) && durationModel.Session.InputMetadata.ContainsKey("word_div"));
             if (feedWordInputs) {
                 durationInputs.AddRange(linguisticInputs.Where(input => input.Name is "word_div" or "word_dur"));
             }
-            Onnx.VerifyInputNames(durationModel, durationInputs);
-            var durationOutputs = durationModel.Run(durationInputs).Cast<NamedOnnxValue>().ToList();
-            List<double> durationFrames = durationOutputs.First().AsTensor<float>().Select(x=>(double)x).ToList();
-            
+            List<double> durationFrames;
+            lock (durationModel.Lock) {
+                Onnx.VerifyInputNames(durationModel.Session, durationInputs);
+                using var outputs = durationModel.Session.Run(durationInputs);
+                durationFrames = outputs.First().AsTensor<float>().Select(x => (double)x).ToList();
+            }
+
             //Alignment
             //(the index of the phoneme to be aligned, the Ms position of the phoneme)
             var phAlignPoints = new List<Tuple<int, double>>();

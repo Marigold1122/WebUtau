@@ -14,15 +14,18 @@ namespace OpenUtau.Core.DiffSinger
     {
         DsConfig dsConfig;
         string rootPath;
-        public NDArray speakerEmbeds = null;
+        readonly string allowedRoot;
+        private readonly object _embedLock = new();
+        public volatile NDArray speakerEmbeds = null;
         const string VoiceColorHeader = DiffSingerUtils.VoiceColorHeader;
 
-        public DiffSingerSpeakerEmbedManager(DsConfig dsConfig, string rootPath) {
+        public DiffSingerSpeakerEmbedManager(DsConfig dsConfig, string rootPath, string? singerLocation = null) {
             this.dsConfig = dsConfig;
             this.rootPath = rootPath;
+            allowedRoot = singerLocation ?? rootPath;
         }
         public NDArray loadSpeakerEmbed(string speaker) {
-            string path = DiffSingerUtils.ResolvePath(rootPath, speaker + ".emb");
+            string path = DiffSingerUtils.ResolvePathWithinRoot(rootPath, speaker + ".emb", allowedRoot);
             if(File.Exists(path)) {
                 using var reader = new BinaryReader(File.OpenRead(path));
                 return np.array<float>(Enumerable.Range(0, dsConfig.hiddenSize)
@@ -33,10 +36,9 @@ namespace OpenUtau.Core.DiffSinger
         }
 
         public NDArray getSpeakerEmbeds() {
-            if(speakerEmbeds == null) {
-                if(dsConfig.speakers == null) {
-                    return null;
-                } else {
+            if (speakerEmbeds is not null || dsConfig.speakers == null) return speakerEmbeds;
+            lock (_embedLock) {
+                if (speakerEmbeds is null) {
                     var embeds = np.zeros<float>(dsConfig.hiddenSize, dsConfig.speakers.Count);
                     foreach(var spkId in Enumerable.Range(0, dsConfig.speakers.Count)) {
                         embeds[":", spkId] = loadSpeakerEmbed(dsConfig.speakers[spkId]);

@@ -20,6 +20,30 @@ namespace OpenUtau.Core.DiffSinger {
         public static string ResolvePath(string rootPath, string relativePath) =>
             Path.GetFullPath(Path.Combine(rootPath, relativePath.Replace('\\', '/')));
 
+        public static string ResolvePathWithinRoot(string rootPath, string relativePath, string allowedRoot) {
+            var path = ResolvePath(rootPath, relativePath);
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(allowedRoot));
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+            // 逐级检查已存在的链接，防止目录链接把合法的相对路径指向声库外。
+            void Validate(string candidate, int depth) {
+                if (candidate.Equals(root, comparison)) return;
+                if (depth > 32 || !candidate.StartsWith(prefix, comparison))
+                    throw new InvalidDataException($"路径超出声库根目录或链接层级过深：{relativePath}");
+                var current = root;
+                foreach (var part in candidate[prefix.Length..].Split(Path.DirectorySeparatorChar)) {
+                    if (part.Length == 0) continue;
+                    var parent = current;
+                    current = Path.Combine(parent, part);
+                    FileSystemInfo entry = Directory.Exists(current) ? new DirectoryInfo(current) : new FileInfo(current);
+                    if (entry.LinkTarget is { } target)
+                        Validate(Path.GetFullPath(target, parent), depth + 1);
+                }
+            }
+            Validate(path, 0);
+            return path;
+        }
+
         internal static string AcousticRoot(string location) =>
             !File.Exists(Path.Combine(location, "dsconfig.yaml")) &&
             File.Exists(Path.Combine(location, "dsmain", "dsconfig.yaml"))
@@ -37,7 +61,7 @@ namespace OpenUtau.Core.DiffSinger {
                 dirs.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(singerLocation)));
             }
             if (!string.IsNullOrEmpty(phonemesRelativePath)) {
-                dirs.Add(Path.GetDirectoryName(ResolvePath(root, phonemesRelativePath)));
+                dirs.Add(Path.GetDirectoryName(ResolvePathWithinRoot(root, phonemesRelativePath, singerLocation ?? root)));
             }
             return dirs.Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal).ToArray();
         }
@@ -45,7 +69,7 @@ namespace OpenUtau.Core.DiffSinger {
         public static string? FindDictionaryPath(IEnumerable<string> searchDirs, IEnumerable<string> dictionaryNames) {
             foreach (var name in dictionaryNames) {
                 foreach (var dir in searchDirs) {
-                    var path = ResolvePath(dir, name);
+                    var path = ResolvePathWithinRoot(dir, name, dir);
                     if (File.Exists(path)) return path;
                 }
             }
@@ -54,7 +78,8 @@ namespace OpenUtau.Core.DiffSinger {
 
         internal static IEnumerable<string> LanguageDictionaries(IEnumerable<string> dirs) =>
             dirs.Where(Directory.Exists).SelectMany(dir =>
-                Directory.EnumerateFiles(dir, "dsdict-*.yaml").OrderBy(path => path, StringComparer.Ordinal));
+                Directory.EnumerateFiles(dir, "dsdict-*.yaml")
+                    .Select(file => ResolvePathWithinRoot(dir, file, dir)).OrderBy(path => path, StringComparer.Ordinal));
 
         public static IG2p LoadSymbolTypeG2p(string rootPath, string? singerLocation = null,
                 string? phonemesRelativePath = null) {

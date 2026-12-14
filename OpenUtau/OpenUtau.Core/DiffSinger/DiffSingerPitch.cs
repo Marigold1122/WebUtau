@@ -16,6 +16,7 @@ namespace OpenUtau.Core.DiffSinger
     public class DsPitch : IDisposable
     {
         string rootPath;
+        readonly string allowedRoot;
         DsConfig dsConfig;
         Dictionary<string, int> languageIds = new Dictionary<string, int>();
         Dictionary<string, int> phonemeTokens;
@@ -31,8 +32,9 @@ namespace OpenUtau.Core.DiffSinger
         public DsPitch(string rootPath, string? singerLocation = null)
         {
             this.rootPath = rootPath;
+            allowedRoot = singerLocation ?? rootPath;
             dsConfig = Core.Yaml.DefaultDeserializer.Deserialize<DsConfig>(
-                File.ReadAllText(DiffSingerUtils.ResolvePath(rootPath, "dsconfig.yaml"),
+                File.ReadAllText(DiffSingerUtils.ResolvePathWithinRoot(rootPath, "dsconfig.yaml", allowedRoot),
                     System.Text.Encoding.UTF8));
             if(dsConfig.pitch == null){
                 throw new Exception("This voicebank doesn't contain a pitch model");
@@ -42,7 +44,7 @@ namespace OpenUtau.Core.DiffSinger
                 if(dsConfig.languages == null) {
                     throw new Exception("\"languages\" field is not specified in dsconfig.yaml");
                 }
-                var langIdPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.languages);
+                var langIdPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.languages, allowedRoot);
                 try {
                     languageIds = DiffSingerUtils.LoadLanguageIds(langIdPath);
                 } catch (Exception e) {
@@ -54,17 +56,17 @@ namespace OpenUtau.Core.DiffSinger
             if (dsConfig.phonemes == null) {
                 throw new Exception("Configuration key \"phonemes\" is null.");
             }
-            string phonemesPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes);
+            string phonemesPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.phonemes, allowedRoot);
             phonemeTokens = DiffSingerUtils.LoadPhonemes(phonemesPath);
             //Load models
             if (dsConfig.linguistic == null) {
                 throw new Exception("Configuration key \"linguistic\" is null.");
             }
-            var linguisticModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.linguistic);
+            var linguisticModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.linguistic, allowedRoot);
             var linguisticModelBytes = File.ReadAllBytes(linguisticModelPath);
             linguisticHash = XXH64.DigestOf(linguisticModelBytes);
             linguisticModel = Onnx.getInferenceSession(linguisticModelBytes);
-            var pitchModelPath = DiffSingerUtils.ResolvePath(rootPath, dsConfig.pitch);
+            var pitchModelPath = DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.pitch, allowedRoot);
             var pitchModelBytes = File.ReadAllBytes(pitchModelPath);
             pitchHash = XXH64.DigestOf(pitchModelBytes);
             pitchModel = Onnx.getInferenceSession(pitchModelBytes);
@@ -78,7 +80,7 @@ namespace OpenUtau.Core.DiffSinger
 
         public DiffSingerSpeakerEmbedManager getSpeakerEmbedManager(){
             if(speakerEmbedManager is null) {
-                speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, rootPath);
+                speakerEmbedManager = new DiffSingerSpeakerEmbedManager(dsConfig, rootPath, allowedRoot);
             }
             return speakerEmbedManager;
         }
@@ -92,7 +94,7 @@ namespace OpenUtau.Core.DiffSinger
         int PhonemeTokenize(string phoneme){
             bool success = phonemeTokens.TryGetValue(phoneme, out int token);
             if(!success){
-                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by pitch model. Please check {DiffSingerUtils.ResolvePath(rootPath, dsConfig.phonemes)}");
+                throw new Exception($"Phoneme \"{phoneme}\" isn't supported by pitch model. Please check {DiffSingerUtils.ResolvePathWithinRoot(rootPath, dsConfig.phonemes, allowedRoot)}");
             }
             return token;
         }
@@ -167,7 +169,7 @@ namespace OpenUtau.Core.DiffSinger
             }
 
             Onnx.VerifyInputNames(linguisticModel, linguisticInputs);
-            var linguisticOutputs = linguisticModel.Run(linguisticInputs).Cast<NamedOnnxValue>().ToList();
+            using var linguisticOutputs = linguisticModel.Run(linguisticInputs);
             Tensor<float> encoder_out = linguisticOutputs
                 .Where(o => o.Name == "encoder_out")
                 .First()
@@ -315,7 +317,7 @@ namespace OpenUtau.Core.DiffSinger
             }
 
             Onnx.VerifyInputNames(pitchModel, pitchInputs);
-            var pitchOutputs = pitchModel.Run(pitchInputs).Cast<NamedOnnxValue>().ToList();
+            using var pitchOutputs = pitchModel.Run(pitchInputs);
             var pitch_out = pitchOutputs.First().AsTensor<float>().ToArray();
             var pitchEnd = phrase.timeAxis.MsPosToTickPos(startMs + (totalFrames - 1) * frameMs) - phrase.position;
             if(pitchEnd<=phrase.duration){

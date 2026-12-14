@@ -24,6 +24,8 @@ public partial class SynthesisController {
                 response.Phrases = BuildPhonemeTimingPhraseResponses(job);
             }
             return Ok(response);
+        } catch (EditNotesRejectedException ex) {
+            return Conflict(new { error = ex.Message });
         } catch (PhonemeTimingEditException ex) {
             return StatusCode(ex.StatusCode, new {
                 error = ex.Code,

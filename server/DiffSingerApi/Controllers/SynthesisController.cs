@@ -178,20 +178,24 @@ public partial class SynthesisController : ControllerBase {
         if (job == null)
             return NotFound(new { error = "Job not found." });
 
-        return Ok(new {
-            jobId = job.JobId,
-            status = job.Status,
-            progress = job.Progress,
-            error = job.Error,
-            sampleRate = job.SampleRate,
-            phrases = job.Phrases?.Select(p => new {
-                index = p.Index,
-                startMs = p.StartMs,
-                durationMs = p.DurationMs,
-                status = p.Status,
-                error = p.Error,
-            }),
-        });
+        lock (job.RenderLock) {
+            return Ok(new {
+                jobId = job.JobId,
+                status = job.Status,
+                revision = job.Revision,
+                canCancel = job.Status is "queued" or "preparing" or "rendering" && !job.JobCts.IsCancellationRequested,
+                progress = job.Progress,
+                error = job.Error,
+                sampleRate = job.SampleRate,
+                phrases = job.Phrases?.Select(p => new {
+                    index = p.Index,
+                    startMs = p.StartMs,
+                    durationMs = p.DurationMs,
+                    status = p.Status,
+                    error = p.Error,
+                }).ToArray(),
+            });
+        }
     }
 
     /// <summary>
@@ -316,8 +320,12 @@ public partial class SynthesisController : ControllerBase {
             deviation[internalTick] = point.Cent;
         }
 
-        _synthesis.ApplyPitchDeviationAndRerender(job, deviation, out var affectedIndices);
-        return Ok(BuildPitchResponse(job, affectedIndices));
+        try {
+            _synthesis.ApplyPitchDeviationAndRerender(job, deviation, out var affectedIndices);
+            return Ok(BuildPitchResponse(job, affectedIndices));
+        } catch (EditNotesRejectedException ex) {
+            return Conflict(new { error = ex.Message });
+        }
     }
 
     [HttpPost("jobs/{id}/note-params")]
@@ -344,6 +352,8 @@ public partial class SynthesisController : ControllerBase {
         try {
             _synthesis.ApplyNoteParamsAndRerender(job, updates, out var affectedIndices);
             return Ok(BuildNoteParamsResponse(job, affectedIndices));
+        } catch (EditNotesRejectedException ex) {
+            return Conflict(new { error = ex.Message });
         } catch (Exception ex) {
             return StatusCode(500, new {
                 error = $"note-params internal error: {ex.Message}",

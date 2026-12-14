@@ -22,16 +22,17 @@ namespace OpenUtau.Core.DiffSinger {
         public bool pitch_controllable => config.pitch_controllable;
 
         //Get vocoder by package name
-        public DsVocoder(string name) {
+        public DsVocoder(string name, string? singerLocation = null) {
             byte[] model;
             try {
-                Location = DiffSingerUtils.ResolvePath(PathManager.Inst.DependencyPath, name);
+                var root = singerLocation ?? PathManager.Inst.DependencyPath;
+                Location = DiffSingerUtils.ResolvePathWithinRoot(root, name, root);
                 config = Core.Yaml.DefaultDeserializer.Deserialize<DsVocoderConfig>(
-                    File.ReadAllText(Path.Combine(Location, "vocoder.yaml"),
+                    File.ReadAllText(DiffSingerUtils.ResolvePathWithinRoot(Location, "vocoder.yaml", root),
                         System.Text.Encoding.UTF8));
-                model = File.ReadAllBytes(DiffSingerUtils.ResolvePath(Location, config.model));
+                model = File.ReadAllBytes(DiffSingerUtils.ResolvePathWithinRoot(Location, config.model, root));
             }
-            catch (Exception ex) {
+            catch (Exception ex) when (ex is not InvalidDataException) {
                 throw new MessageCustomizableException(
                     $"Error loading vocoder \"{name}\"",
                     $"<translate:errors.diffsinger.downloadvocoder>",

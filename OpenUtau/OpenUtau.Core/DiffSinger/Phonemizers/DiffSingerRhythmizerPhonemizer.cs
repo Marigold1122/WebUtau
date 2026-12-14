@@ -46,20 +46,21 @@ namespace OpenUtau.Core.DiffSinger {
 
         //Get rhythmizer using package name
         public static DsRhythmizer FromName(string name) {
-            var path = Path.Combine(PathManager.Inst.DependencyPath, name);
-            return new DsRhythmizer(path);
+            var path = DiffSingerUtils.ResolvePathWithinRoot(PathManager.Inst.DependencyPath, name, PathManager.Inst.DependencyPath);
+            return new DsRhythmizer(path, PathManager.Inst.DependencyPath);
         }
 
-        public DsRhythmizer(string path) {
+        public DsRhythmizer(string path, string? allowedRoot = null) {
+            string Resolve(string name) => DiffSingerUtils.ResolvePathWithinRoot(path, name, allowedRoot ?? path);
             this.Location = path;
             config = Core.Yaml.DefaultDeserializer.Deserialize<DsRhythmizerConfig>(
-                File.ReadAllText(Path.Combine(Location, "vocoder.yaml"),
+                File.ReadAllText(Resolve("vocoder.yaml"),
                     System.Text.Encoding.UTF8));
-            phoneDict = LoadPhoneDict(Path.Combine(Location, "dsdict.txt"), Encoding.UTF8);
+            phoneDict = LoadPhoneDict(Resolve("dsdict.txt"), Encoding.UTF8);
             //Load phoneme set
-            string phonemesPath = Path.Combine(Location, config.phonemes);
+            string phonemesPath = Resolve(config.phonemes);
             phonemes = File.ReadLines(phonemesPath, Encoding.UTF8).ToList();
-            session = new InferenceSession(Path.Combine(Location, config.model));
+            session = new InferenceSession(Resolve(config.model));
         }
     }
 
@@ -82,10 +83,10 @@ namespace OpenUtau.Core.DiffSinger {
                 //if rhythmizer is packed within the voicebank
                 var packedRhythmizerPath = Path.Combine(singer.Location, "rhythmizer");
                 if(Directory.Exists(packedRhythmizerPath)) {
-                    rhythmizer = new DsRhythmizer(packedRhythmizerPath);
+                    rhythmizer = new DsRhythmizer(packedRhythmizerPath, singer.Location);
                 } else { 
                     string rhythmizerName;
-                    string rhythmizerYamlPath = Path.Combine(singer.Location, "dsrhythmizer.yaml");
+                    string rhythmizerYamlPath = DiffSingerUtils.ResolvePathWithinRoot(singer.Location, "dsrhythmizer.yaml", singer.Location);
                     if (File.Exists(rhythmizerYamlPath)) {
                         rhythmizerName = Core.Yaml.DefaultDeserializer.Deserialize<DsRhythmizerYaml>(
                             File.ReadAllText(rhythmizerYamlPath, singer.TextFileEncoding)).rhythmizer;
@@ -167,7 +168,7 @@ namespace OpenUtau.Core.DiffSinger {
             inputs.Add(NamedOnnxValue.CreateFromTensor("is_slur",
                 new DenseTensor<bool>(is_slur.ToArray(), new int[] { is_slur.Count }, false)
                 .Reshape(new int[] { 1, is_slur.Count })));
-            var outputs = rhythmizer.session.Run(inputs);
+            using var outputs = rhythmizer.session.Run(inputs);
             ph_dur = outputs.First().AsTensor<float>().Select(x => (double)x).ToList();
             //Align the starting time of vowels to the position of each note, unit: s
             var positions = new List<double>();
