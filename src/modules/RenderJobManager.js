@@ -332,6 +332,7 @@ class RenderJobManager {
 
         if (status === 'cancelled') {
           this.stopPolling()
+          eventBus.emit(EVENTS.JOB_FAILED, { error: data.error || '合成任务已取消', cancelled: true })
           return
         }
 
@@ -407,6 +408,7 @@ class RenderJobManager {
 
       if (status === 'cancelled') {
         this.stopPolling()
+        eventBus.emit(EVENTS.JOB_FAILED, { error: data.error || '合成任务已取消', cancelled: true })
         return
       }
 
@@ -443,6 +445,10 @@ class RenderJobManager {
       this._scheduleNextPoll(IS_INTERNET_MODE ? 2500 : 1000)
     } finally {
       this._pollInFlight = false
+      // 若在途请求返回前已切换世代（例如编辑重启轮询）且尚未挂上新定时器，立即补排一次轮询
+      if (this._pollingActive && !this._pollingTimer && gen !== this._generation) {
+        this._scheduleNextPoll(150)
+      }
     }
   }
 
@@ -480,7 +486,7 @@ class RenderJobManager {
     })
   }
 
-  async _downloadAndCache(phraseInfo, expectedHash = this._getExpectedPhraseHash(phraseInfo.index)) {
+  async _downloadAndCache(phraseInfo, expectedHash = this._getExpectedPhraseHash(phraseInfo.index), attempt = 0) {
     const gen = this._generation
     this._downloadsInFlight.set(phraseInfo.index, expectedHash)
 
@@ -515,6 +521,17 @@ class RenderJobManager {
     } catch (error) {
       if (gen === this._generation) {
         this._knownCompleted.delete(phraseInfo.index)
+        const retryable = !error?.status || error.status === 429 || error.status === 502 || error.status === 503
+        if (retryable && attempt < 2) {
+          const delayMs = (error?.retryAfterSeconds ? error.retryAfterSeconds * 1000 : 800 * (attempt + 1))
+          console.warn(`${M} 短语下载受限/临时失败，将重试(${attempt + 1}/2) | 句子=第${phraseInfo.index}句, 错误=${error.message}`)
+          setTimeout(() => {
+            if (gen === this._generation && !renderCache.isValid(phraseInfo.index, expectedHash)) {
+              this._downloadAndCache(phraseInfo, expectedHash, attempt + 1)
+            }
+          }, delayMs)
+          return
+        }
         console.error(`${M} 下载失败 | 句子=第${phraseInfo.index}句, 错误=${error.message}`)
       }
     } finally {

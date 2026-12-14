@@ -22,6 +22,9 @@ services:
       WebUtau__BindUrl: http://0.0.0.0:38510
       WebUtau__GuestSessionSecret: ${WEBUTAU_GUEST_SESSION_SECRET:?请设置 WEBUTAU_GUEST_SESSION_SECRET}
       WebUtau__AllowedCorsOrigins__0: ${WEBUTAU_PUBLIC_ORIGIN:-http://localhost:8080}
+      WebUtau__TrustedProxies__0: "10.0.0.0/8"
+      WebUtau__TrustedProxies__1: "172.16.0.0/12"
+      WebUtau__TrustedProxies__2: "192.168.0.0/16"
       WebUtau__TrustCloudflareConnectingIp: ${WEBUTAU_TRUST_CF_IP:-false}
       WebUtau__EnableLyricAI: ${WEBUTAU_ENABLE_LYRIC_AI:-false}
       WebUtau__LyricAIDailyGlobalBudgetCalls: ${WEBUTAU_AI_DAILY_BUDGET:-200}
@@ -59,6 +62,8 @@ services:
       WebUtau__RequireGpu: ${WEBUTAU_REQUIRE_GPU:-false}
       WebUtau__MaxConcurrentJobs: ${WEBUTAU_WORKER_MAX_JOBS:-2}
       WebUtau__MaxConcurrentPhraseRenders: ${WEBUTAU_WORKER_MAX_PHRASES:-1}
+      WebUtau__MaxActiveJobsPerGuest: ${WEBUTAU_MAX_ACTIVE_PER_GUEST:-1}
+      WebUtau__MaxQueuedJobsPerGuest: ${WEBUTAU_MAX_QUEUED_PER_GUEST:-1}
       WebUtau__JobRetentionHours: ${WEBUTAU_JOB_RETENTION_HOURS:-1}
       WebUtau__PostgresConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-webutau};Username=${POSTGRES_USER:-webutau};Password=${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
       WebUtau__RedisConnectionString: redis:6379

@@ -16,6 +16,7 @@ RUN dotnet restore server/DiffSingerWorker/DiffSingerWorker.csproj \
 
 COPY OpenUtau/ OpenUtau/
 COPY server/WebUtau.ServiceCore/ server/WebUtau.ServiceCore/
+COPY server/DiffSingerApi/ server/DiffSingerApi/
 COPY server/DiffSingerWorker/ server/DiffSingerWorker/
 
 RUN dotnet publish server/DiffSingerWorker/DiffSingerWorker.csproj \

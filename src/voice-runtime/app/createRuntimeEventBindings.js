@@ -133,6 +133,8 @@ export function createRuntimeEventBindings({
       total,
       status,
       progress,
+      queuePosition: payload.queuePosition ?? null,
+      estimatedWaitSeconds: payload.estimatedWaitSeconds ?? null,
     })
   }
 

@@ -1,4 +1,4 @@
-import { RENDER_API_BASE_URL, buildRenderApiUrl } from '../config/serviceEndpoints.js'
+import { IS_INTERNET_MODE, RENDER_API_BASE_URL, buildRenderApiUrl } from '../config/serviceEndpoints.js'
 import { assertValidPhonemeTimingEditRequest } from '../shared/phonemeTimingContract.js'
 
 const STATUS_TIMEOUT_MS = 15_000
@@ -42,7 +42,8 @@ export class RenderApiError extends Error {
 }
 
 async function _fetchWithTimeout(url, options = {}, timeoutMs = 0) {
-  const fetchOptions = { credentials: 'same-origin', ...options }
+  const credentials = IS_INTERNET_MODE && RENDER_API_BASE_URL ? 'include' : 'same-origin'
+  const fetchOptions = { credentials, ...options }
   if (!timeoutMs || typeof AbortController === 'undefined') {
     return fetch(url, fetchOptions)
   }
