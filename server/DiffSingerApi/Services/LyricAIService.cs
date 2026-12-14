@@ -1,3 +1,4 @@
+using WebUtau.ServiceCore;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -37,10 +38,15 @@ public sealed class LyricAIService {
     private readonly HttpClient _http;
     private readonly ILogger<LyricAIService> _logger;
 
+    private readonly ServiceRuntimeOptions runtime;
+    private readonly RedisJobCoordinator? redis;
+
     public LyricAIService(
         IOptions<LyricAIOptions> options,
         IHttpClientFactory httpFactory,
-        ILogger<LyricAIService> logger) {
+        ILogger<LyricAIService> logger, ServiceRuntimeOptions? runtime = null, RedisJobCoordinator? redis = null) {
+        this.runtime = runtime ?? new();
+        this.redis = redis;
         _options = options.Value;
         _http = httpFactory.CreateClient("lyric-ai");
         _logger = logger;
@@ -175,7 +181,11 @@ public sealed class LyricAIService {
     private async Task<GenerateResult> CallLLMOnceAsync(
         string apiKey, string fullUrl, string model,
         IReadOnlyList<ChatMessage> messages, CancellationToken ct) {
+        if (runtime.EnableLyricAI != true) return new(false, null, "平台写词未启用", 403);
+        if (messages.Sum(m => (long)m.Content.Length + m.Role.Length) > runtime.LyricAIMaxPromptChars)
+            return new(false, null, "提示词过长", 400);
         var payload = new {
+            max_tokens = runtime.LyricAIMaxOutputTokens,
             model = model,
             messages = messages.Select(m => new { role = m.Role, content = m.Content }),
             response_format = new { type = "json_object" },
@@ -191,14 +201,18 @@ public sealed class LyricAIService {
         try {
             using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             cts.CancelAfter(TimeSpan.FromSeconds(Math.Max(5, _options.TimeoutSeconds)));
+            // 每次纠错重试单独扣平台额度，用户额度退还不影响此计数。
+            ct.ThrowIfCancellationRequested();
+            if (runtime.Internet && !await redis!.SpendGlobalAsync())
+                return new(false, null, "平台今日调用额度已用完", 429);
             using var response = await _http.SendAsync(msg, cts.Token);
             var bodyText = await response.Content.ReadAsStringAsync(cts.Token);
 
             if (!response.IsSuccessStatusCode) {
-                _logger.LogWarning("LyricAI upstream {Status}: {Body}", (int)response.StatusCode, bodyText);
+                _logger.LogWarning("写词服务返回 {Status}", (int)response.StatusCode);
                 return new GenerateResult(
                     false, null,
-                    $"LLM 服务返回 {(int)response.StatusCode}: {Truncate(bodyText, 200)}",
+                    $"LLM 服务返回 {(int)response.StatusCode}",
                     (int)response.StatusCode);
             }
 
@@ -216,16 +230,11 @@ public sealed class LyricAIService {
         } catch (TaskCanceledException) {
             return new GenerateResult(false, null, $"LLM 请求超时（{_options.TimeoutSeconds}s）", null);
         } catch (HttpRequestException ex) {
-            _logger.LogWarning(ex, "LyricAI HTTP error");
-            return new GenerateResult(false, null, $"LLM 网络错误: {ex.Message}", null);
+            _logger.LogWarning("写词服务请求失败 {Type}", ex.GetType().Name);
+            return new GenerateResult(false, null, "写词服务网络错误", null);
         } catch (Exception ex) {
-            _logger.LogError(ex, "LyricAI unexpected error");
-            return new GenerateResult(false, null, $"LLM 内部错误: {ex.Message}", null);
+            _logger.LogError("写词服务异常 {Type}", ex.GetType().Name);
+            return new GenerateResult(false, null, "写词服务内部错误", null);
         }
-    }
-
-    private static string Truncate(string s, int max) {
-        if (string.IsNullOrEmpty(s)) return "";
-        return s.Length <= max ? s : s.Substring(0, max) + "...";
     }
 }

@@ -26,6 +26,8 @@ public partial class SynthesisService : IHostedService {
     private readonly CancellationTokenSource _cts = new();
     private readonly ManualResetEventSlim _signal = new(false);
     private bool _initialized;
+    // 独立进程由外层队列控制渲染时机，重放历史编辑期间不启动后台循环。
+    private bool _externallyScheduled = false;
 
     // Limits how many phrases can be running through the DiffSinger pipeline at the
     // same time. Multiple jobs interleave naturally on this semaphore, giving each
@@ -488,7 +490,7 @@ public partial class SynthesisService : IHostedService {
     /// 阶段 1: 准备 —— 加载 MIDI、音素化、音高预测、提取短语列表
     /// 此阶段完成后前端弹窗关闭，用户可以自由操作
     /// </summary>
-    private (List<RenderPhrase> allPhrases, IRenderer renderer) PrepareJob(SynthesisJob job) {
+    private (List<RenderPhrase> allPhrases, IRenderer renderer) PrepareJob(SynthesisJob job, CancellationToken token = default) {
         // Find singer
         var singer = SingerManager.Inst.Singers.Values
             .FirstOrDefault(s => s.Id == job.SingerId)
@@ -552,7 +554,7 @@ public partial class SynthesisService : IHostedService {
         project.ValidateFull();
 
         Log.Information("Job {JobId}: waiting for phonemization, {Parts} voice part(s)...", job.JobId, voiceParts.Count);
-        WaitForPhonemization(voiceParts, 120, 1000, "prepare");
+        WaitForPhonemization(voiceParts, 120, 1000, "prepare", token);
         Log.Information("Job {JobId}: phonemization complete.", job.JobId);
 
         // Classic UTAU 不走音高预测路径；如果这里不更新 Progress，前端进度条会一直
@@ -565,7 +567,7 @@ public partial class SynthesisService : IHostedService {
 
         var totalPhrases = voiceParts.Sum(p => p.renderPhrases.Count);
         if (totalPhrases == 0) {
-            Thread.Sleep(3000);
+            if (token.WaitHandle.WaitOne(3000)) token.ThrowIfCancellationRequested();
             project.Validate(new ValidateOptions { SkipPhonemizer = true });
             totalPhrases = voiceParts.Sum(p => p.renderPhrases.Count);
         }
@@ -605,7 +607,7 @@ public partial class SynthesisService : IHostedService {
         var renderer = project.tracks[0].RendererSettings.Renderer;
         if (renderer != null && renderer.SupportsRenderPitch) {
             job.Progress = "Predicting pitch...";
-            ApplyAutoPitch(job, project, voiceParts, renderer);
+            ApplyAutoPitch(job, project, voiceParts, renderer, token);
         } else {
             Log.Information("Job {JobId}: renderer {Renderer} does not support pitch prediction, skipping.",
                 job.JobId, renderer?.GetType().Name ?? "null");
@@ -654,7 +656,7 @@ public partial class SynthesisService : IHostedService {
             job.Status = "rendering";
             job.Progress = $"正在渲染短语（0/{(affectedCount > 0 ? affectedCount : totalPhrases)}）";
             // 已暂停的循环仍绑定任务和服务令牌，开门后继续处理本次修改。
-            if (job.RenderLoopCts == null) StartRenderLoop(job, prepare: false);
+            if (!_externallyScheduled && job.RenderLoopCts == null) StartRenderLoop(job, prepare: false);
         }
     }
 
@@ -757,7 +759,7 @@ public partial class SynthesisService : IHostedService {
     /// 渲染顺序：优先渲染 PriorityPhraseIndex 开始的连续短语，然后回头补未渲染的
     /// edit-notes 会通过清除 RenderedSet 中的 index 来让本循环重新渲染受影响的短语
     /// </summary>
-    private void RenderPhrases(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer, CancellationToken jobToken = default) {
+    private void RenderPhrases(SynthesisJob job, List<RenderPhrase> allPhrases, IRenderer renderer, CancellationToken jobToken = default, Action<int>? phraseFinished = null) {
         while (true) {
             job.RenderGate.Wait(jobToken);
             int nextIndex;
@@ -867,6 +869,8 @@ public partial class SynthesisService : IHostedService {
                     job.CurrentPhraseQuietGate.Set();
                 }
             }
+            jobToken.ThrowIfCancellationRequested();
+            phraseFinished?.Invoke(nextIndex);
         }
     }
 
@@ -978,13 +982,14 @@ public partial class SynthesisService : IHostedService {
         Log.Information("Job {JobId}: extracted {Count} pitch points (before deviation).", job.JobId, points.Count);
     }
 
-    private void ApplyAutoPitch(SynthesisJob job, UProject project, List<UVoicePart> voiceParts, IRenderer renderer) {
+    private void ApplyAutoPitch(SynthesisJob job, UProject project, List<UVoicePart> voiceParts, IRenderer renderer, CancellationToken token) {
         var allPhrases = voiceParts.SelectMany(p => p.renderPhrases).ToList();
         float minPitD = -1200;
         if (project.expressions.TryGetValue(Ustx.PITD, out var pitdDescriptor))
             minPitD = pitdDescriptor.min;
 
         for (int ph_i = 0; ph_i < allPhrases.Count; ph_i++) {
+            token.ThrowIfCancellationRequested();
             job.Progress = $"Predicting pitch ({ph_i + 1}/{allPhrases.Count})...";
             var phrase = allPhrases[ph_i];
             try {
@@ -1495,12 +1500,6 @@ public partial class SynthesisService : IHostedService {
         // 对每个 part 应用编辑
         foreach (var part in voiceParts) {
             Log.Information("[edit-notes] part.position={PartPos}, notes count={Count}", part.position, part.notes.Count);
-            // 列出 part 中所有音符用于调试匹配
-            foreach (var n in part.notes.Take(30)) {
-                Log.Information("[edit-notes]   existing note: pos={Pos} dur={Dur} tone={Tone} lyric={Lyric}",
-                    n.position, n.duration, n.tone, n.lyric);
-            }
-
             foreach (var edit in edits) {
                 // 前端已将 tick 从 state.ppq 转为 480 PPQ，这里直接使用
                 int pos480 = edit.Position;
@@ -1594,15 +1593,6 @@ public partial class SynthesisService : IHostedService {
 
         Log.Information("[edit-notes] after ValidateFull: old phrases={Old}, new phrases={New}",
             originalPhraseCount, allPhrases.Count);
-        // 列出新的 notes 状态
-        foreach (var part in voiceParts) {
-            Log.Information("[edit-notes] part notes after edit:");
-            foreach (var n in part.notes.Take(30)) {
-                Log.Information("[edit-notes]   note: pos={Pos} dur={Dur} tone={Tone} lyric={Lyric}",
-                    n.position, n.duration, n.tone, n.lyric);
-            }
-        }
-
         if (lyricOnlyEdit) {
             EnsureLyricEditPreservesStructure(job, edits, voiceParts, allPhrases, originalPhraseCount, originalLyricsByNote);
         }
@@ -1773,12 +1763,12 @@ public partial class SynthesisService : IHostedService {
         }
     }
 
-    private static void WaitForPhonemization(List<UVoicePart> voiceParts, int maxWaits, int delayMs, string context) {
+    private static void WaitForPhonemization(List<UVoicePart> voiceParts, int maxWaits, int delayMs, string context, CancellationToken token = default) {
         for (int wait = 0; wait < maxWaits; wait++) {
             if (voiceParts.All(part => part.PhonemesUpToDate)) {
                 return;
             }
-            Thread.Sleep(delayMs);
+            if (token.WaitHandle.WaitOne(delayMs)) token.ThrowIfCancellationRequested();
         }
         throw new TimeoutException($"Phonemization timed out during {context}.");
     }

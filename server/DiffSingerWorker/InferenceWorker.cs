@@ -1,0 +1,141 @@
+using DiffSingerApi.Services;
+using OpenUtau.Core;
+using WebUtau.ServiceCore;
+
+namespace DiffSingerWorker;
+
+public sealed class InferenceWorker(ServiceRuntimeOptions options, SynthesisService engine, RedisJobCoordinator queue,
+    S3ArtifactStore files, PostgresJobRepository jobs, ServiceMetrics metrics, ILogger<InferenceWorker> log) : BackgroundService {
+    private volatile bool ready;
+    private readonly CancellationTokenSource force = new();
+    private readonly Dictionary<string, DateTime> hot = new();
+    private PublishedVoicebank[] singers = [];
+
+    public async Task<bool> ReadyAsync() {
+        if (!ready) return false;
+        await Task.WhenAll(queue.PingAsync(), jobs.PingAsync(), files.PingAsync());
+        return ready;
+    }
+
+    protected override async Task ExecuteAsync(CancellationToken stop) {
+        await Task.Yield();
+        try {
+            if (OperatingSystem.IsLinux()) log.LogInformation("CUDA 动态库路径 {Path}，系统目录存在 {Exists}",
+                Environment.GetEnvironmentVariable("LD_LIBRARY_PATH"), Directory.Exists("/usr/local/cuda/lib64"));
+            singers = engine.InitializeWorker(options);
+            if (singers.Length == 0) throw new InvalidOperationException("未发现可发布的 DiffSinger 声库");
+            if (options.RequireGpu || !string.IsNullOrEmpty(options.WarmupVoicebankId)) Warmup(stop);
+            await jobs.EnsureSchemaAsync();
+            await files.EnsureBucketAsync();
+            stop.ThrowIfCancellationRequested();
+            await queue.HeartbeatAsync(singers);
+            ready = !stop.IsCancellationRequested;
+            var consumers = Enumerable.Range(0, Math.Max(1, options.MaxConcurrentJobs))
+                .Select(_ => ConsumeAsync(stop)).ToArray();
+            await Task.WhenAll(consumers.Append(MaintainAsync(stop)).Append(CleanAsync(stop)));
+        } catch (OperationCanceledException) when (stop.IsCancellationRequested) {
+        } catch (Exception ex) {
+            log.LogError(ex, "推理进程未就绪，暂停领单");
+        } finally {
+            ready = false;
+            try { engine.CloseWorker(); }
+            finally {
+                foreach (var singer in SingerManager.Inst.Singers.Values) singer.FreeMemory();
+            }
+        }
+    }
+
+    private void Warmup(CancellationToken token) {
+        var id = Guid.NewGuid().ToString("N");
+        var singer = string.IsNullOrEmpty(options.WarmupVoicebankId) ? singers[0].Id : options.WarmupVoicebankId;
+        // 480 PPQ 的单音节短句，包含歌词、开音和关音事件。
+        var midi = Convert.FromHexString("4D546864000000060000000101E04D54726B0000001200FF05016100903C648360803C0000FF2F00");
+        try {
+            var job = engine.Prepare(new(id,"",singer,"ZH","",null),midi,token);
+            engine.Render(job,token);
+            if (job.Status != "completed" || new FileInfo(job.OutputPath!).Length <= 44)
+                throw new InvalidOperationException("声库模型预热未生成音频");
+        } finally { engine.Forget(id); }
+    }
+
+    private async Task MaintainAsync(CancellationToken stop) {
+        while (!stop.IsCancellationRequested) {
+            await Task.Delay(8000,stop);
+            try {
+                await Task.WhenAll(jobs.PingAsync(),files.PingAsync());
+                if (stop.IsCancellationRequested) return;
+                await queue.HeartbeatAsync(singers);
+                ready = !stop.IsCancellationRequested;
+            } catch (Exception ex) {
+                ready = false;
+                log.LogWarning("基础设施检查失败 {Type}",ex.GetType().Name);
+            }
+        }
+    }
+
+    private async Task CleanAsync(CancellationToken stop) {
+        while (!stop.IsCancellationRequested) {
+            try {
+                string[] cached;
+                lock (hot) cached = hot.Keys.ToArray();
+                foreach (var id in cached) {
+                    if (await queue.CancelledAsync(id)) {
+                        lock (hot) if (hot.ContainsKey(id)) Evict(id);
+                    }
+                }
+                lock (hot) {
+                    foreach (var id in hot.Where(p => p.Value < DateTime.UtcNow.AddHours(-options.JobRetentionHours)).Select(p => p.Key).ToArray())
+                        Evict(id);
+                }
+                foreach (var (id,owner) in await jobs.ExpiredAsync()) {
+                    await queue.CancelAsync(id);
+                    await files.DeletePrefixAsync(id+"/");
+                    await jobs.DeleteAsync(id,owner);
+                    lock (hot) if (hot.ContainsKey(id)) Evict(id);
+                }
+            } catch (Exception ex) { log.LogWarning("清理失败 {Type}",ex.GetType().Name); }
+            await Task.Delay(TimeSpan.FromMinutes(1),stop);
+        }
+    }
+
+    private void Evict(string id) {
+        hot.Remove(id);
+        engine.Forget(id);
+    }
+
+    private async Task ConsumeAsync(CancellationToken stop) {
+        while (!stop.IsCancellationRequested) {
+            try {
+                var claim = ready ? await queue.TakeAsync() : null;
+                if (claim == null) { await Task.Delay(350,stop); continue; }
+                lock (hot) hot.Remove(claim.JobId);
+                var run = new RenderExecution(engine,options,jobs,queue,files,metrics,log);
+                bool keep;
+                try { keep = await run.ExecuteAsync(claim,force.Token); }
+                catch {
+                    // 未能持久化结果时让租约超时再重新领取。
+                    lock (hot) Evict(claim.JobId);
+                    throw;
+                }
+                lock (hot) {
+                    if (keep) hot[claim.JobId] = DateTime.UtcNow;
+                    else Evict(claim.JobId);
+                    while (hot.Count > Math.Max(0,options.MaxHotProjects)) Evict(hot.MinBy(p => p.Value).Key);
+                }
+                await queue.ReleaseAsync(claim);
+            } catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+            catch (Exception ex) {
+                log.LogError("队列执行失败 {Type}",ex.GetType().Name);
+                await Task.Delay(1000,stop);
+            }
+        }
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken) {
+        ready = false;
+        force.CancelAfter(TimeSpan.FromSeconds(options.ShutdownGraceSeconds));
+        var draining = base.StopAsync(cancellationToken);
+        try { await queue.WithdrawAsync(); }
+        finally { await draining; }
+    }
+}

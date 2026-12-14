@@ -8,6 +8,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../WebUtau.ServiceCore/WebUtau.ServiceCore.csproj" />
     <ProjectReference Include="..\..\OpenUtau\OpenUtau.Core\OpenUtau.Core.csproj" />
     <ProjectReference Include="..\..\OpenUtau\OpenUtau.Plugin.Builtin\OpenUtau.Plugin.Builtin.csproj" />
   </ItemGroup>

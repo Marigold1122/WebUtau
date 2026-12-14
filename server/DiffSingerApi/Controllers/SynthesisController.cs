@@ -172,6 +172,9 @@ public partial class SynthesisController : ControllerBase {
         return Ok(new { jobId });
     }
 
+    [HttpGet("jobs/{id}/events")]
+    public IActionResult Events(string id) => _synthesis.GetJob(id) == null ? NotFound() : NoContent();
+
     [HttpGet("jobs/{id}")]
     public IActionResult GetJob(string id) {
         var job = _synthesis.GetJob(id);
@@ -230,7 +233,7 @@ public partial class SynthesisController : ControllerBase {
         if (!System.IO.File.Exists(phrase.OutputPath))
             return NotFound(new { error = "Phrase file not found." });
 
-        Response.Headers["Cache-Control"] = "no-store, no-cache, max-age=0";
+        Response.Headers["Cache-Control"] = "private, no-store";
         Response.Headers["Pragma"] = "no-cache";
         Response.Headers["Expires"] = "0";
         Response.Headers["Content-Disposition"] = "inline";
@@ -251,6 +254,7 @@ public partial class SynthesisController : ControllerBase {
         if (!System.IO.File.Exists(job.OutputPath))
             return NotFound(new { error = "Output file not found." });
 
+        Response.Headers.CacheControl = "private, no-store";
         var stream = System.IO.File.OpenRead(job.OutputPath);
         return File(stream, "audio/wav", $"{id}.wav");
     }
@@ -354,11 +358,8 @@ public partial class SynthesisController : ControllerBase {
             return Ok(BuildNoteParamsResponse(job, affectedIndices));
         } catch (EditNotesRejectedException ex) {
             return Conflict(new { error = ex.Message });
-        } catch (Exception ex) {
-            return StatusCode(500, new {
-                error = $"note-params internal error: {ex.Message}",
-                stackTrace = ex.StackTrace,
-            });
+        } catch (Exception) {
+            return StatusCode(500, new { error = "编辑失败" });
         }
     }
 
@@ -436,11 +437,8 @@ public partial class SynthesisController : ControllerBase {
             return Ok(BuildNoteParamsResponse(job, affectedIndices));
         } catch (EditNotesRejectedException ex) {
             return Conflict(new { error = ex.Message });
-        } catch (Exception ex) {
-            return StatusCode(500, new {
-                error = $"edit-notes internal error: {ex.Message}",
-                stackTrace = ex.StackTrace,
-            });
+        } catch (Exception) {
+            return StatusCode(500, new { error = "编辑失败" });
         }
     }
 

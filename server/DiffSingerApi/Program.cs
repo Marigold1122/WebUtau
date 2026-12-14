@@ -1,3 +1,4 @@
+using WebUtau.ServiceCore;
 using System.Runtime.InteropServices;
 using DiffSingerApi.Services;
 using OpenUtau.Core;
@@ -10,7 +11,16 @@ Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 // OnnxRuntime.Gpu requires cudnn64_9.dll at runtime. It may live in conda,
 // CUDA Toolkit, or a standalone cuDNN install. Scan well-known environment
 // variables to locate them and prepend to PATH for the OS dynamic linker.
-if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
+var builder = WebApplication.CreateBuilder(args);
+builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
+var options = builder.Configuration.GetSection(ServiceRuntimeOptions.SectionName).Get<ServiceRuntimeOptions>() ?? new();
+if (!options.Internet && !options.DeploymentMode.Equals("Local", StringComparison.OrdinalIgnoreCase))
+    throw new InvalidOperationException("无法识别部署模式");
+if (string.IsNullOrWhiteSpace(builder.Configuration["urls"])) builder.WebHost.UseUrls(options.BindUrl);
+builder.Services.AddSingleton(options);
+builder.Services.AddSingleton<ServiceMetrics>();
+
+if (!options.Internet && RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
     bool CudnnExists(string dir) =>
         Directory.Exists(dir) && Directory.GetFiles(dir, "cudnn*.dll").Length > 0;
 
@@ -61,8 +71,6 @@ if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) {
     }
 }
 
-var builder = WebApplication.CreateBuilder(args);
-
 // Serilog
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
@@ -72,7 +80,7 @@ builder.Host.UseSerilog();
 
 // ONNX Runtime — auto-select GPU acceleration when available.
 // Override with environment variable MELODY_ONNX_RUNNER (e.g. "CPU", "CUDA").
-{
+if (!options.Internet) {
     var runnerOptions = Onnx.getRunnerOptions();
     var envRunner = Environment.GetEnvironmentVariable("MELODY_ONNX_RUNNER");
     if (!string.IsNullOrEmpty(envRunner)) {
@@ -118,38 +126,74 @@ builder.Host.UseSerilog();
         string.IsNullOrEmpty(Preferences.Default.OnnxRunner) ? "CPU" : Preferences.Default.OnnxRunner);
 }
 
-// 让 appsettings.Local.json（gitignore）不依赖 ASPNETCORE_ENVIRONMENT 也能覆盖
-// 主配置——本地填 LLM API key 用，避免误把 key 提交到仓库
-builder.Configuration.AddJsonFile("appsettings.Local.json", optional: true, reloadOnChange: true);
-
-// Services
-builder.Services.AddSingleton<SynthesisService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<SynthesisService>());
-builder.Services.AddScoped<VoicebankService>();
-
-// AI 写词：选项绑定 + 单例限速器 + 服务（HttpClient 工厂下的命名 client）
-builder.Services.Configure<LyricAIOptions>(
-    builder.Configuration.GetSection(LyricAIOptions.SectionName));
+if (options.Internet) {
+    if (options.GuestSessionSecret.Length < 32) throw new InvalidOperationException("请配置至少 32 字符的随机游客签名密钥");
+    if (options.AllowedCorsOrigins.Contains("*")) throw new InvalidOperationException("公网模式必须指定具体来源");
+    builder.Services.AddSingleton(new GuestSessionSigner(options.GuestSessionSecret));
+    builder.Services.AddSingleton<PostgresJobRepository>();
+    builder.Services.AddSingleton<RedisJobCoordinator>();
+    builder.Services.AddSingleton<S3ArtifactStore>();
+    builder.Services.AddSingleton<MidiBudgetValidator>();
+    builder.Services.AddSingleton<InternetSynthesisCoordinator>();
+} else {
+    builder.Services.AddSingleton<SynthesisService>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<SynthesisService>());
+    builder.Services.AddScoped<VoicebankService>();
+}
+builder.Services.Configure<LyricAIOptions>(builder.Configuration.GetSection(LyricAIOptions.SectionName));
 builder.Services.AddSingleton<LyricAIRateLimiter>();
-builder.Services.AddHttpClient("lyric-ai");
+builder.Services.AddHttpClient("lyric-ai").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<LyricAIService>();
-
-builder.Services.AddControllers();
-
-// CORS — allow frontend dev server
-builder.Services.AddCors(options => {
-    options.AddDefaultPolicy(policy => {
-        policy.AllowAnyOrigin()
-              .AllowAnyMethod()
-              .AllowAnyHeader()
-              .WithExposedHeaders("Content-Disposition");
-    });
-});
+builder.Services.AddControllers(mvc => mvc.Conventions.Add(new DeploymentControllers(options.Internet)));
+builder.Services.AddCors(cors => cors.AddDefaultPolicy(policy => {
+    if (options.Internet) policy.WithOrigins(options.AllowedCorsOrigins).AllowCredentials();
+    else policy.AllowAnyOrigin();
+    policy.AllowAnyMethod().AllowAnyHeader().WithExposedHeaders("Content-Disposition", "Retry-After");
+}));
 
 var app = builder.Build();
-
+if (options.Internet) {
+    app.Use(async (ctx, next) => {
+        try { await next(); }
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested) { }
+        catch (Exception ex) {
+            Log.Error("网关请求异常 {TraceId} {Type}", ctx.TraceIdentifier, ex.GetType().Name);
+            if (ctx.Response.HasStarted) { ctx.Abort(); return; }
+            ctx.Response.Clear();
+            ctx.Response.StatusCode = ex is BadHttpRequestException bad ? bad.StatusCode : 500;
+            await ctx.Response.WriteAsJsonAsync(new { error = "请求处理失败", code = "request_failed", traceId = ctx.TraceIdentifier });
+        }
+    });
+    app.UseTrustedHeaders(options);
+    await app.Services.GetRequiredService<PostgresJobRepository>().EnsureSchemaAsync();
+    await app.Services.GetRequiredService<S3ArtifactStore>().EnsureBucketAsync();
+}
 app.UseCors();
+if (options.Internet) {
+    app.UseWhen(ctx => ctx.Request.Path.StartsWithSegments("/api"), branch => {
+        branch.Use(async (ctx, next) => {
+            if (ctx.Request.Path.StartsWithSegments("/api/voicebanks/upload")) {
+                ctx.Response.StatusCode = 403;
+                return;
+            }
+            if (ctx.Request.Headers.Origin.Count > 0 && !HttpMethods.IsGet(ctx.Request.Method)) {
+                var origin = ctx.Request.Headers.Origin.ToString();
+                if (!options.AllowedCorsOrigins.Contains(origin) &&
+                    !string.Equals(origin, $"{ctx.Request.Scheme}://{ctx.Request.Host}", StringComparison.OrdinalIgnoreCase)) {
+                    ctx.Response.StatusCode = 403;
+                    return;
+                }
+            }
+            await next();
+        });
+        branch.UseMiddleware<GuestSessionMiddleware>();
+    });
+}
+app.MapManagement(async () => {
+    if (!options.Internet) return app.Services.GetRequiredService<SynthesisService>().IsInitialized;
+    await app.Services.GetRequiredService<PostgresJobRepository>().PingAsync();
+    await app.Services.GetRequiredService<S3ArtifactStore>().PingAsync();
+    return await app.Services.GetRequiredService<RedisJobCoordinator>().HasHealthyWorkerAsync();
+});
 app.MapControllers();
-
-Log.Information("DiffSinger API starting on http://localhost:38510");
-app.Run("http://0.0.0.0:38510");
+app.Run();

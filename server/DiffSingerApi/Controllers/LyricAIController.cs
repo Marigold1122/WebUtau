@@ -1,3 +1,4 @@
+using WebUtau.ServiceCore;
 using System.Text.Json;
 using DiffSingerApi.Services;
 using Microsoft.AspNetCore.Mvc;
@@ -12,10 +13,15 @@ public class LyricAIController : ControllerBase {
     private readonly LyricAIRateLimiter _limiter;
     private readonly LyricAIOptions _options;
 
+    private readonly ServiceRuntimeOptions runtime;
+    private readonly RedisJobCoordinator? redis;
+
     public LyricAIController(
         LyricAIService service,
         LyricAIRateLimiter limiter,
-        IOptions<LyricAIOptions> options) {
+        IOptions<LyricAIOptions> options, ServiceRuntimeOptions? runtime = null, RedisJobCoordinator? redis = null) {
+        this.runtime = runtime ?? new();
+        this.redis = redis;
         _service = service;
         _limiter = limiter;
         _options = options.Value;
@@ -60,14 +66,24 @@ public class LyricAIController : ControllerBase {
 
     [HttpPost("lyric")]
     public async Task<IActionResult> Lyric([FromBody] GenerateLyricRequest req, CancellationToken ct) {
+        if (runtime.EnableLyricAI != true) return StatusCode(403);
         if (req == null || req.Messages == null || req.Messages.Count == 0) {
             return BadRequest(new GenerateLyricResponse { Message = "messages 不能为空" });
         }
 
         // 这一路只走平台 key + 按 IP 限速。用户自带 key 的请求由前端直连 LLM 厂商，
         // 根本不会到这里——所以不需要也不能区分"是否用户 key"
-        var ip = ResolveClientIp();
-        var (allowed, snap) = _limiter.TryConsume(ip, _options.DailyLimitPerIp);
+        if (req.Messages.Any(m => m == null) || req.Messages.Sum(m => (long)(m.Content?.Length ?? 0) + (m.Role?.Length ?? 0)) > runtime.LyricAIMaxPromptChars)
+            return BadRequest(new GenerateLyricResponse { Message = "提示词过长" });
+        var ip = Gateway.ClientIp(HttpContext);
+        var day = RedisJobCoordinator.Day;
+        var limit = _options.DailyLimitPerIp;
+        var (allowed, snap) = runtime.Internet
+            ? Snapshot(await redis!.ConsumeIpAsync(ip, day, limit))
+            : _limiter.TryConsume(ip, limit);
+        async Task<LyricAIRateLimiter.QuotaSnapshot> RefundAsync() => runtime.Internet
+            ? Snapshot(await redis!.RefundIpAsync(ip, day)).Item2
+            : _limiter.Refund(ip, limit);
         if (!allowed) {
             var quotaDto = ToDto(snap);
             return StatusCode(429, new GenerateLyricResponse {
@@ -89,8 +105,8 @@ public class LyricAIController : ControllerBase {
 
         // 上游错误（401 / 超时 / 网络）——retries 之后没拿到合规歌词，退还配额
         if (!result.Ok && result.ParseFailure == null) {
-            var refunded = _limiter.Refund(ip, _options.DailyLimitPerIp);
-            int status = result.UpstreamStatus == 401 ? 401 : 500;
+            var refunded = await RefundAsync();
+            int status = result.UpstreamStatus is 401 or 429 or 400 ? result.UpstreamStatus.Value : 500;
             return StatusCode(status, new GenerateLyricResponse {
                 Quota = ToDto(refunded),
                 Message = result.ErrorMessage,
@@ -99,7 +115,7 @@ public class LyricAIController : ControllerBase {
 
         // 重试用尽仍不合规——退还配额，告诉前端结构化的失败原因（用最后一次的错位）
         if (!result.Ok && result.ParseFailure != null) {
-            var refunded = _limiter.Refund(ip, _options.DailyLimitPerIp);
+            var refunded = await RefundAsync();
             return StatusCode(422, new GenerateLyricResponse {
                 Quota = ToDto(refunded),
                 ParseFailure = ToDto(result.ParseFailure),
@@ -115,9 +131,11 @@ public class LyricAIController : ControllerBase {
     }
 
     [HttpGet("lyric/quota")]
-    public IActionResult Quota() {
-        var ip = ResolveClientIp();
-        var snap = _limiter.Peek(ip, _options.DailyLimitPerIp);
+    public async Task<IActionResult> Quota() {
+        if (runtime.EnableLyricAI != true) return StatusCode(403);
+        var ip = Gateway.ClientIp(HttpContext);
+        var snap = runtime.Internet ? Snapshot(await redis!.PeekIpAsync(ip, RedisJobCoordinator.Day)).Item2
+            : _limiter.Peek(ip, _options.DailyLimitPerIp);
         return Ok(ToDto(snap));
     }
 
@@ -132,13 +150,9 @@ public class LyricAIController : ControllerBase {
             Actual = failure.Actual,
         };
 
-    private string ResolveClientIp() {
-        // 反向代理（Nginx / Cloudflare）会把真实客户端 IP 放 X-Forwarded-For
-        var fwd = Request.Headers["X-Forwarded-For"].FirstOrDefault();
-        if (!string.IsNullOrWhiteSpace(fwd)) {
-            // X-Forwarded-For 格式 "client, proxy1, proxy2"——取最左
-            return fwd.Split(',')[0].Trim();
-        }
-        return HttpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+    private (bool, LyricAIRateLimiter.QuotaSnapshot) Snapshot(int used) {
+        var limit = Math.Max(0, _options.DailyLimitPerIp);
+        var count = used < 0 ? limit : used;
+        return (used >= 0, new(count, Math.Max(0, limit - count), limit));
     }
 }

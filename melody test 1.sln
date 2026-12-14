@@ -12,6 +12,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "OpenUtau.Plugin.Builtin", "
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DiffSingerApi", "server\DiffSingerApi\DiffSingerApi.csproj", "{91F57040-4ADD-0E3E-BF3F-D4BD28D79533}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "WebUtau.ServiceCore", "server\WebUtau.ServiceCore\WebUtau.ServiceCore.csproj", "{FA5585A0-B3B9-4AD2-BA88-C02628088D6C}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DiffSingerWorker", "server\DiffSingerWorker\DiffSingerWorker.csproj", "{D4E5E401-E063-45DD-9088-8F8A6A4988D5}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -30,6 +34,14 @@ Global
 		{91F57040-4ADD-0E3E-BF3F-D4BD28D79533}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{91F57040-4ADD-0E3E-BF3F-D4BD28D79533}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{91F57040-4ADD-0E3E-BF3F-D4BD28D79533}.Release|Any CPU.Build.0 = Release|Any CPU
+		{FA5585A0-B3B9-4AD2-BA88-C02628088D6C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{FA5585A0-B3B9-4AD2-BA88-C02628088D6C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{FA5585A0-B3B9-4AD2-BA88-C02628088D6C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{FA5585A0-B3B9-4AD2-BA88-C02628088D6C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{D4E5E401-E063-45DD-9088-8F8A6A4988D5}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{D4E5E401-E063-45DD-9088-8F8A6A4988D5}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{D4E5E401-E063-45DD-9088-8F8A6A4988D5}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{D4E5E401-E063-45DD-9088-8F8A6A4988D5}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -38,6 +50,8 @@ Global
 		{3F20D299-4410-0A24-EBAB-3BA398F973D8} = {1AE56092-7EA8-C90D-8D7B-C6A9DBAEBBF3}
 		{5369EFBB-0E32-E1C8-BCF6-31F6F4C8D6C0} = {1AE56092-7EA8-C90D-8D7B-C6A9DBAEBBF3}
 		{91F57040-4ADD-0E3E-BF3F-D4BD28D79533} = {DAD03CFC-D5FA-AC94-41C7-9ABAB326F09E}
+		{FA5585A0-B3B9-4AD2-BA88-C02628088D6C} = {DAD03CFC-D5FA-AC94-41C7-9ABAB326F09E}
+		{D4E5E401-E063-45DD-9088-8F8A6A4988D5} = {DAD03CFC-D5FA-AC94-41C7-9ABAB326F09E}
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {A86CD19D-083E-40AC-92D5-52D04CF3CBC1}

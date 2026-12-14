@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <TargetFramework Condition="'$(TargetFramework)' == ''">net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../WebUtau.ServiceCore/WebUtau.ServiceCore.csproj" />
+    <ProjectReference Include="..\..\OpenUtau\OpenUtau.Core\OpenUtau.Core.csproj" />
+    <ProjectReference Include="..\..\OpenUtau\OpenUtau.Plugin.Builtin\OpenUtau.Plugin.Builtin.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Melanchall.DryWetMidi" Version="7.2.0" />
+    <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="Serilog.Sinks.Console" Version="6.0.0" />
+    <PackageReference Include="Serilog.AspNetCore" Version="8.0.3" />
+  </ItemGroup>
+
+  <!-- 复用本地引擎和编辑响应映射，独立发布时不携带网关配置与入口。 -->
+  <ItemGroup>
+    <Compile Include="../DiffSingerApi/Services/Management.cs" />
+    <Compile Include="../DiffSingerApi/Services/VoicebankService.cs" />
+    <Compile Include="../DiffSingerApi/Models/*.cs" />
+    <Compile Include="../DiffSingerApi/Services/SynthesisService*.cs" />
+    <Compile Include="../DiffSingerApi/Services/PhonemeTimingAdapter*.cs" />
+    <Compile Include="../DiffSingerApi/Services/DiffSingerPhonemizerSelector.cs" />
+    <Compile Include="../DiffSingerApi/Controllers/SynthesisController*.cs" />
+  </ItemGroup>
+</Project>
