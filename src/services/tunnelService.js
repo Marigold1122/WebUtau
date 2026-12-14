@@ -1,3 +1,5 @@
+import { IS_INTERNET_MODE } from '../config/serviceEndpoints.js'
+
 const DEFAULT_INTERVAL_MS = 1500
 const READY_INTERVAL_MS = 5000
 const DOWNLOADING_INTERVAL_MS = 600
@@ -53,6 +55,14 @@ export function isTauriRuntime() {
 }
 
 export async function getTunnelStatus() {
+  if (IS_INTERNET_MODE) {
+    return normalizeStatus({
+      ...FALLBACK_STATUS,
+      state: 'disabled',
+      message: '公网服务模式未启用本地隧道',
+      source: 'internet',
+    })
+  }
   if (isTauriEnv()) {
     try {
       const raw = await tauriInvoke('tunnel_get_status')

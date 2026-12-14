@@ -9,6 +9,7 @@ import { normalizeReverbConfig } from '../../project/reverbConfigState.js'
 import { getProjectDuration } from '../../services/PreviewProjector.js'
 import { collectConvertedTrackRefs } from '../../vocal/VocalPlaybackResolver.js'
 import { encodeWavFile } from './encodeWavFile.js'
+import { AI_CONTENT_LABEL, IS_INTERNET_MODE } from '../../../config/serviceEndpoints.js'
 import { t } from '../../../i18n/index.js'
 
 const REVERB_TAIL_EXTRA_SEC = 1.5
@@ -620,7 +621,11 @@ export class OfflineAudioExporter {
       length: trimLength,
       getChannelData: (ch) => finalChannels[ch],
     }
-    const wavBlob = encodeWavFile(audioLike, bitDepth)
+    const wavBlob = encodeWavFile(
+      audioLike,
+      bitDepth,
+      IS_INTERNET_MODE ? { comment: AI_CONTENT_LABEL } : null,
+    )
 
     onProgress?.({ phase: 'done', message: t('modal.export.progress_done'), percent: 100 })
     const fileName = `${project.fileName?.replace(/\.[^.]+$/, '') || 'export'}_mix_${sampleRate}hz_${bitDepth}bit.wav`

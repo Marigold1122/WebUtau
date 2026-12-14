@@ -6,6 +6,7 @@ import {
   watchTunnelStatus,
 } from '../services/tunnelService.js'
 import { onLocaleChange, t } from '../i18n/index.js'
+import { IS_INTERNET_MODE } from '../config/serviceEndpoints.js'
 
 function stateLabel(state) {
   if (!state) return t('share.state.unknown')
@@ -63,6 +64,10 @@ class SharePanel {
 
   init(container) {
     if (!container || this._root) return
+    if (IS_INTERNET_MODE) {
+      container.hidden = true
+      return
+    }
     this._root = container
     container.classList.add('share-panel-section')
     container.innerHTML = `

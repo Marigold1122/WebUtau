@@ -1,5 +1,6 @@
 import eventBus from '../core/EventBus.js'
 import { EVENTS } from '../config/constants.js'
+import { IS_INTERNET_MODE } from '../config/serviceEndpoints.js'
 import renderApi from '../api/RenderApi.js'
 import renderCache from './RenderCache.js'
 import phraseStore from '../core/PhraseStore.js'
@@ -7,10 +8,14 @@ import phonemeTimingStore from './PhonemeTimingStore.js'
 
 const M = '[渲染管理]'
 
-// 心跳间隔（ms）。后端默认 idle 阈值 20s，这里取 1/4 左右提供容错：
-// 3-4 次连续心跳丢失（短暂断网 / GC pause / 后台节流初期）都不会被后端误杀。
-// 前台用户几乎无感知这个频率，服务端开销也只是哈希表查一次。
-const HEARTBEAT_INTERVAL_MS = 5_000
+// 心跳间隔（ms）：Internet 模式下放宽至 15s，Local 模式保持 5s。
+const HEARTBEAT_INTERVAL_MS = IS_INTERNET_MODE ? 15_000 : 5_000
+const POLL_INTERVAL_QUEUED_MS = 3_000
+const POLL_INTERVAL_PREPARING_MS = 1_200
+const POLL_INTERVAL_RENDERING_MS = 900
+const POLL_INTERVAL_LOCAL_MS = 500
+const HIDDEN_BACKOFF_MULTIPLIER = 3
+const MAX_POLL_INTERVAL_MS = 15_000
 
 class RenderJobManager {
   constructor() {
@@ -28,6 +33,8 @@ class RenderJobManager {
     this._heartbeatTimer = null
     this._heartbeatInFlight = false
     this._heartbeatJobId = null
+    this._eventSource = null
+    this._pollingActive = false
   }
 
   async submitMidi(midiFile, singerId, language, options = {}) {
@@ -52,10 +59,12 @@ class RenderJobManager {
   }
 
   stopPolling() {
-    if (this._pollingTimer) clearInterval(this._pollingTimer)
+    this._pollingActive = false
+    if (this._pollingTimer) clearTimeout(this._pollingTimer)
     this._pollingTimer = null
+    this._closeEventSource()
     // 所有"停止轮询"的触发点都对应 job 已进入终态或被废弃，心跳也就失去意义。
-    // restartForEdit 场景走 _startPolling（内部先 clear 旧 interval）不经过这里，
+    // restartForEdit 场景走 _startPolling（内部先 clear 旧 timer）不经过这里，
     // 所以心跳不会被误停。
     this._stopHeartbeat()
   }
@@ -93,6 +102,7 @@ class RenderJobManager {
     this._knownCompleted = validCompleted
     this._downloadsInFlight.clear()
     console.log(`${M} 编辑后重启 | 世代=${oldGen}→${this._generation}, 已完成集合=${oldSize}→${validCompleted.size}, 新句数=${newPhraseCount}`)
+    this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
   }
 
@@ -120,6 +130,7 @@ class RenderJobManager {
     for (const idx of affected) {
       this._downloadsInFlight.delete(idx)
     }
+    this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
   }
 
@@ -159,8 +170,63 @@ class RenderJobManager {
   }
 
   _startPolling() {
-    if (this._pollingTimer) clearInterval(this._pollingTimer)
-    this._pollingTimer = setInterval(() => this._poll(), 500)
+    if (this._pollingTimer) clearTimeout(this._pollingTimer)
+    this._pollingTimer = null
+    this._pollingActive = true
+    this._openEventSourceIfSupported()
+    this._scheduleNextPoll(IS_INTERNET_MODE ? 250 : POLL_INTERVAL_LOCAL_MS)
+  }
+
+  _scheduleNextPoll(delayMs) {
+    if (!this._pollingActive) return
+    if (this._pollingTimer) clearTimeout(this._pollingTimer)
+    const isHidden = typeof document !== 'undefined' && document.hidden === true
+    const effective = isHidden
+      ? Math.min(MAX_POLL_INTERVAL_MS, Math.round(delayMs * HIDDEN_BACKOFF_MULTIPLIER))
+      : Math.min(MAX_POLL_INTERVAL_MS, Math.max(250, Math.round(delayMs)))
+    this._pollingTimer = setTimeout(() => {
+      this._pollingTimer = null
+      this._poll()
+    }, effective)
+  }
+
+  _computeNextPollDelay(status, retryAfterSeconds = null) {
+    if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+      return Math.min(MAX_POLL_INTERVAL_MS, Math.max(1500, retryAfterSeconds * 1000))
+    }
+    if (!IS_INTERNET_MODE) return POLL_INTERVAL_LOCAL_MS
+    if (status === 'queued') return POLL_INTERVAL_QUEUED_MS
+    if (status === 'preparing') return POLL_INTERVAL_PREPARING_MS
+    return POLL_INTERVAL_RENDERING_MS
+  }
+
+  _openEventSourceIfSupported() {
+    this._closeEventSource()
+    if (!IS_INTERNET_MODE) return
+    const jobId = phraseStore.getJobId()
+    if (!jobId) return
+    const es = renderApi.openJobEvents(jobId)
+    if (!es) return
+    this._eventSource = es
+    const triggerPoll = () => {
+      if (this._pollingActive && !this._pollInFlight) {
+        this._scheduleNextPoll(120)
+      }
+    }
+    es.addEventListener('progress', triggerPoll)
+    es.addEventListener('completed', triggerPoll)
+    es.addEventListener('failed', triggerPoll)
+    es.onerror = () => {
+      // SSE 断开或不支持时静默降级为自适应轮询
+      this._closeEventSource()
+    }
+  }
+
+  _closeEventSource() {
+    if (this._eventSource) {
+      try { this._eventSource.close() } catch { /* ignore */ }
+      this._eventSource = null
+    }
   }
 
   // ---- 心跳 ----
@@ -244,6 +310,10 @@ class RenderJobManager {
           completed: 0,
           total,
           progress: data.progress,
+          queuePosition: data.queuePosition ?? null,
+          estimatedWaitSeconds: data.estimatedWaitSeconds ?? null,
+          revision: data.revision ?? null,
+          canCancel: data.canCancel ?? true,
           phrases,
         })
 
@@ -253,14 +323,20 @@ class RenderJobManager {
           return
         }
 
-        if (status === 'failed') {
+        if (status === 'failed' || status === 'partial_failed') {
           this.stopPolling()
-          console.error(`${M} 渲染失败 | 错误=${data.error || '未知'}`)
-          eventBus.emit(EVENTS.JOB_FAILED, { error: data.error })
+          console.error(`${M} 渲染失败 | 状态=${status} | 错误=${data.error || '未知'}`)
+          eventBus.emit(EVENTS.JOB_FAILED, { error: data.error || '渲染未能完整完成' })
+          return
+        }
+
+        if (status === 'cancelled') {
+          this.stopPolling()
           return
         }
 
         console.log(`${M} 轮询 | 状态=${status}, 进度=0/${total}`)
+        this._scheduleNextPoll(this._computeNextPollDelay(status, data.retryAfterSeconds))
         return
       }
 
@@ -314,6 +390,10 @@ class RenderJobManager {
         completed,
         total,
         progress: data.progress,
+        queuePosition: data.queuePosition ?? null,
+        estimatedWaitSeconds: data.estimatedWaitSeconds ?? null,
+        revision: data.revision ?? null,
+        canCancel: data.canCancel ?? true,
         phrases,
       })
 
@@ -322,19 +402,45 @@ class RenderJobManager {
       if (status === 'completed') {
         this.stopPolling()
         console.log(`${M} 渲染全部完成 | 总句数=${total}`)
+        return
       }
 
-      if (status === 'failed') {
+      if (status === 'cancelled') {
         this.stopPolling()
-        console.error(`${M} 渲染失败 | 错误=${data.error || '未知'}`)
-        // 把 phrase 层面的错误也打出来，方便排查
+        return
+      }
+
+      if (status === 'failed' || status === 'partial_failed') {
+        this.stopPolling()
+        const errMsg = data.error
+          || (status === 'partial_failed' ? '部分短语合成或完整音频合并失败' : '渲染失败')
+        console.error(`${M} 渲染失败 | 状态=${status} | 错误=${errMsg}`)
         for (const p of failedPhrases.slice(0, 5)) {
           if (p.error) console.error(`${M}   第${p.index}句: ${p.error}`)
         }
-        eventBus.emit(EVENTS.JOB_FAILED, { error: data.error })
+        eventBus.emit(EVENTS.JOB_FAILED, { error: errMsg })
+        return
       }
+
+      this._scheduleNextPoll(this._computeNextPollDelay(status, data.retryAfterSeconds))
     } catch (error) {
-      if (gen === this._generation) console.error(`${M} 轮询异常 |`, error)
+      if (gen !== this._generation) return
+      const status = error?.status || 0
+      if (status === 404 || status === 410) {
+        this.stopPolling()
+        console.warn(`${M} 任务已失效或过期 (${status})`)
+        eventBus.emit(EVENTS.JOB_FAILED, { error: error.message || '任务已过期或不存在，请重新提交合成' })
+        return
+      }
+      if (status === 429 || status === 503) {
+        const baseSec = error?.retryAfterSeconds || 3
+        const jitterMs = Math.round(Math.random() * 600)
+        console.warn(`${M} 服务限流/繁忙 (${status})，${baseSec}s 后重试`)
+        this._scheduleNextPoll(baseSec * 1000 + jitterMs)
+        return
+      }
+      console.error(`${M} 轮询异常 |`, error)
+      this._scheduleNextPoll(IS_INTERNET_MODE ? 2500 : 1000)
     } finally {
       this._pollInFlight = false
     }

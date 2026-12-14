@@ -4,7 +4,10 @@ let cachedVoicebanks = null
 
 export async function fetchVoicebanks({ useCache = true } = {}) {
   if (useCache && cachedVoicebanks) return cachedVoicebanks
-  const response = await fetch(buildRenderApiUrl('/api/voicebanks'))
+  const response = await fetch(buildRenderApiUrl('/api/voicebanks'), {
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
   if (!response.ok) throw new Error('获取声库失败: HTTP ' + response.status)
   const voicebanks = await response.json()
   if (!Array.isArray(voicebanks) || voicebanks.length === 0) {

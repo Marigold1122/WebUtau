@@ -1,6 +1,9 @@
 import { RENDER_API_BASE_URL, buildRenderApiUrl } from '../config/serviceEndpoints.js'
 import { assertValidPhonemeTimingEditRequest } from '../shared/phonemeTimingContract.js'
 
+const STATUS_TIMEOUT_MS = 15_000
+const HEARTBEAT_TIMEOUT_MS = 10_000
+
 let _audioCtx = null
 
 function _getAudioContext() {
@@ -16,6 +19,56 @@ function _buildPhraseDownloadUrl(jobId, phraseIndex, versionKey = null) {
   return url.toString()
 }
 
+function _parseRetryAfterSeconds(response, body) {
+  const headerVal = response?.headers?.get?.('Retry-After')
+  if (headerVal) {
+    const asNum = Number.parseFloat(headerVal)
+    if (Number.isFinite(asNum) && asNum > 0) return Math.ceil(asNum)
+  }
+  if (Number.isFinite(body?.retryAfterSeconds) && body.retryAfterSeconds > 0) {
+    return Math.ceil(body.retryAfterSeconds)
+  }
+  return null
+}
+
+export class RenderApiError extends Error {
+  constructor(message, { status = 0, code = null, retryAfterSeconds = null } = {}) {
+    super(message)
+    this.name = 'RenderApiError'
+    this.status = status
+    this.code = code
+    this.retryAfterSeconds = retryAfterSeconds
+  }
+}
+
+async function _fetchWithTimeout(url, options = {}, timeoutMs = 0) {
+  const fetchOptions = { credentials: 'same-origin', ...options }
+  if (!timeoutMs || typeof AbortController === 'undefined') {
+    return fetch(url, fetchOptions)
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetch(url, { ...fetchOptions, signal: controller.signal })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function _parseJsonResponse(response, fallbackPrefix) {
+  const data = await response.json().catch(() => null)
+  if (!response.ok) {
+    const retryAfterSeconds = _parseRetryAfterSeconds(response, data)
+    const msg = data?.error || data?.message || `${fallbackPrefix}: HTTP ${response.status}`
+    throw new RenderApiError(msg, {
+      status: response.status,
+      code: data?.code || null,
+      retryAfterSeconds,
+    })
+  }
+  return data
+}
+
 const renderApi = {
   async submitJob(midiFile, singerId, language, options = {}) {
     const formData = new FormData()
@@ -26,118 +79,113 @@ const renderApi = {
       formData.append('noteParamsJson', JSON.stringify(options.noteParams))
     }
 
-    const response = await fetch(buildRenderApiUrl('/api/synthesize'), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl('/api/synthesize'), {
       method: 'POST',
       body: formData,
     })
-    return response.json()
+    return _parseJsonResponse(response, 'submitJob failed')
   },
   async getJobStatus(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}`))
-    return response.json()
+    const response = await _fetchWithTimeout(
+      buildRenderApiUrl(`/api/jobs/${jobId}`),
+      { cache: 'no-store' },
+      STATUS_TIMEOUT_MS,
+    )
+    return _parseJsonResponse(response, 'getJobStatus failed')
+  },
+  openJobEvents(jobId) {
+    if (typeof EventSource === 'undefined' || !jobId) return null
+    return new EventSource(buildRenderApiUrl(`/api/jobs/${jobId}/events`), { withCredentials: true })
   },
   async downloadPhrase(jobId, phraseIndex, versionKey = null) {
-    const response = await fetch(_buildPhraseDownloadUrl(jobId, phraseIndex, versionKey), {
+    const response = await _fetchWithTimeout(_buildPhraseDownloadUrl(jobId, phraseIndex, versionKey), {
       cache: 'no-store',
     })
-    if (!response.ok) throw new Error(`downloadPhrase failed: ${response.status}`)
+    if (!response.ok) {
+      throw new RenderApiError(`downloadPhrase failed: ${response.status}`, { status: response.status })
+    }
     const arrayBuffer = await response.arrayBuffer()
     const audioContext = _getAudioContext()
     return audioContext.decodeAudioData(arrayBuffer)
   },
   async downloadJob(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/download`))
-    if (!response.ok) throw new Error(`downloadJob failed: ${response.status}`)
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/download`), {
+      cache: 'no-store',
+    })
+    if (!response.ok) {
+      throw new RenderApiError(`downloadJob failed: ${response.status}`, { status: response.status })
+    }
     return response.blob()
   },
   async setPriority(jobId, phraseIndex) {
-    await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/priority`), {
+    await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/priority`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ phraseIndex }),
-    })
+    }, HEARTBEAT_TIMEOUT_MS)
   },
   async getPitch(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`))
-    if (!response.ok) throw new Error(`getPitch failed: ${response.status}`)
-    return response.json()
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {}, STATUS_TIMEOUT_MS)
+    return _parseJsonResponse(response, 'getPitch failed')
   },
   async getPhonemeTimings(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`))
-    const data = await response.json().catch(() => null)
-    if (!response.ok) {
-      throw new Error(data?.error || `getPhonemeTimings failed: ${response.status}`)
-    }
-    return data
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {}, STATUS_TIMEOUT_MS)
+    return _parseJsonResponse(response, 'getPhonemeTimings failed')
   },
   async applyPhonemeTimingEdit(jobId, edit) {
     const request = assertValidPhonemeTimingEditRequest(edit)
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
     })
-    const data = await response.json().catch(() => null)
-    if (!response.ok) {
-      throw new Error(data?.error || `applyPhonemeTimingEdit failed: ${response.status}`)
-    }
-    return data
+    return _parseJsonResponse(response, 'applyPhonemeTimingEdit failed')
   },
   async applyPitchDeviation(jobId, deviation) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deviation }),
     })
-    const data = await response.json().catch(() => null)
-    if (!response.ok) {
-      throw new Error(data?.error || `applyPitchDeviation failed: ${response.status}`)
-    }
-    return data
+    return _parseJsonResponse(response, 'applyPitchDeviation failed')
   },
   async applyNoteParams(jobId, notes) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/note-params`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/note-params`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ notes }),
     })
-    const data = await response.json().catch(() => null)
-    if (!response.ok) {
-      throw new Error(data?.error || `applyNoteParams failed: ${response.status}`)
-    }
-    return data
+    return _parseJsonResponse(response, 'applyNoteParams failed')
   },
   async deleteJob(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}`), {
       method: 'DELETE',
-    })
+    }, HEARTBEAT_TIMEOUT_MS)
     if (!response.ok && response.status !== 404) {
-      throw new Error(`deleteJob failed: ${response.status}`)
+      throw new RenderApiError(`deleteJob failed: ${response.status}`, { status: response.status })
     }
   },
   /**
    * 心跳：告诉后端这个 job 的客户端还在。
-   * 返回 true = 心跳被后端接受；false = 404（job 已结束或被清理），前端应停止后续心跳。
+   * 返回 true = 心跳被后端接受；false = 404/410（job 已结束或被清理），前端应停止后续心跳。
    */
   async heartbeat(jobId) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/heartbeat`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/heartbeat`), {
       method: 'POST',
-    })
-    if (response.status === 404) return false
-    if (!response.ok) throw new Error(`heartbeat failed: ${response.status}`)
+    }, HEARTBEAT_TIMEOUT_MS)
+    if (response.status === 404 || response.status === 410) return false
+    if (!response.ok) {
+      throw new RenderApiError(`heartbeat failed: ${response.status}`, { status: response.status })
+    }
     return true
   },
   async editNotes(jobId, edits) {
-    const response = await fetch(buildRenderApiUrl(`/api/jobs/${jobId}/edit-notes`), {
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/edit-notes`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ edits }),
     })
-    const data = await response.json().catch(() => null)
-    if (!response.ok) {
-      throw new Error(data?.error || `edit-notes failed: ${response.status}`)
-    }
-    return data
+    return _parseJsonResponse(response, 'edit-notes failed')
   },
 }
 

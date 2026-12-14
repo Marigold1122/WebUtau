@@ -129,12 +129,31 @@ function detectStageLabel(progressText, status) {
   return '准备音轨'
 }
 
+function formatQueueDetail(payload) {
+  const pos = Number.isInteger(payload?.queuePosition) && payload.queuePosition > 0
+    ? payload.queuePosition
+    : null
+  if (!pos) return null
+  const eta = Number.isFinite(payload?.estimatedWaitSeconds) && payload.estimatedWaitSeconds > 0
+    ? Math.ceil(payload.estimatedWaitSeconds)
+    : null
+  return eta ? `排队中（第 ${pos} 位，约 ${eta} 秒）` : `排队中（第 ${pos} 位）`
+}
+
 export function buildPredictionOverlayText(percent, payload = null) {
+  if (payload?.status === 'queued') {
+    const detail = formatQueueDetail(payload)
+    if (detail) return detail
+  }
   const label = detectStageLabel(payload?.progress, payload?.status)
   return `正在${label} ${percent}%`
 }
 
 export function buildPredictionStatusText(trackName, percent, payload = null) {
+  if (payload?.status === 'queued') {
+    const detail = formatQueueDetail(payload)
+    if (detail) return `${detail}: ${trackName || '当前轨道'}`
+  }
   const label = detectStageLabel(payload?.progress, payload?.status)
   return `${label}: ${trackName || '当前轨道'} ${percent}%`
 }

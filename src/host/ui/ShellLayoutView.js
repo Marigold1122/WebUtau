@@ -39,6 +39,7 @@ import {
 } from './trackStatusText.js'
 import { WorkspaceSplitController } from './WorkspaceSplitController.js'
 import sharePanel from '../../ui/SharePanel.js'
+import { IS_INTERNET_MODE } from '../../config/serviceEndpoints.js'
 import { onLocaleChange, t } from '../../i18n/index.js'
 
 const TRACK_HEADER_FALLBACK_WIDTH = 240
@@ -153,6 +154,12 @@ export class ShellLayoutView {
     this.refs.statusBar?.classList.add('is-empty')
     this._loadInspectorVoicebanks()
     sharePanel.init(document.getElementById('share-tunnel-section'))
+    if (IS_INTERNET_MODE) {
+      const vcSection = document.getElementById('voice-conversion-section')
+      if (vcSection) vcSection.hidden = true
+      const vcGroup = vcSection?.closest?.('.inspector-section')
+      if (vcGroup) vcGroup.hidden = true
+    }
     this.workspaceSplitController.init()
     if (!this.fileMenu.isConnected) {
       document.body.appendChild(this.fileMenu)
