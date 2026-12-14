@@ -1,0 +1,35 @@
+# syntax=docker/dockerfile:1.7
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+WORKDIR /src
+
+COPY OpenUtau/OpenUtau.Core/OpenUtau.Core.csproj OpenUtau/OpenUtau.Core/
+COPY OpenUtau/OpenUtau.Plugin.Builtin/OpenUtau.Plugin.Builtin.csproj OpenUtau/OpenUtau.Plugin.Builtin/
+COPY server/WebUtau.ServiceCore/WebUtau.ServiceCore.csproj server/WebUtau.ServiceCore/
+COPY server/DiffSingerApi/DiffSingerApi.csproj server/DiffSingerApi/
+
+RUN dotnet restore server/DiffSingerApi/DiffSingerApi.csproj -p:TargetFramework=net10.0
+
+COPY OpenUtau/ OpenUtau/
+COPY server/WebUtau.ServiceCore/ server/WebUtau.ServiceCore/
+COPY server/DiffSingerApi/ server/DiffSingerApi/
+
+RUN dotnet publish server/DiffSingerApi/DiffSingerApi.csproj \
+    -c Release \
+    -p:TargetFramework=net10.0 \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app/publish .
+
+ENV ASPNETCORE_ENVIRONMENT=Production \
+    WebUtau__DeploymentMode=Internet \
+    WebUtau__BindUrl=http://0.0.0.0:38510
+
+USER app
+EXPOSE 38510
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:38510/healthz || exit 1
+ENTRYPOINT ["dotnet", "DiffSingerApi.dll"]

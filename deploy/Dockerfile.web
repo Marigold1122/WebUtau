@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1.7
+FROM node:22-alpine AS build
+WORKDIR /app
+
+ARG VITE_APP_MODE=internet
+ARG VITE_AI_CONTENT_LABEL="AI Generated Singing Audio (WebUtau)"
+ENV VITE_APP_MODE=${VITE_APP_MODE}
+ENV VITE_AI_CONTENT_LABEL=${VITE_AI_CONTENT_LABEL}
+
+COPY package.json package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY index.html voice-runtime.html vite.config.js style.css host-dialog.css voice-runtime.css ./
+COPY public ./public
+COPY src ./src
+RUN npm run build
+
+FROM nginx:1.27-alpine AS runtime
+COPY deploy/nginx/webutau.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1/nginx-health || exit 1

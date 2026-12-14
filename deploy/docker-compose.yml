@@ -1,0 +1,130 @@
+services:
+  nginx:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.web
+      args:
+        VITE_APP_MODE: internet
+        VITE_AI_CONTENT_LABEL: ${WEBUTAU_AI_CONTENT_LABEL:-AI Generated Singing Audio (WebUtau)}
+    ports:
+      - "${WEBUTAU_HTTP_PORT:-8080}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    environment:
+      WebUtau__DeploymentMode: Internet
+      WebUtau__BindUrl: http://0.0.0.0:38510
+      WebUtau__GuestSessionSecret: ${WEBUTAU_GUEST_SESSION_SECRET:?请设置 WEBUTAU_GUEST_SESSION_SECRET}
+      WebUtau__AllowedCorsOrigins__0: ${WEBUTAU_PUBLIC_ORIGIN:-http://localhost:8080}
+      WebUtau__TrustCloudflareConnectingIp: ${WEBUTAU_TRUST_CF_IP:-false}
+      WebUtau__EnableLyricAI: ${WEBUTAU_ENABLE_LYRIC_AI:-false}
+      WebUtau__LyricAIDailyGlobalBudgetCalls: ${WEBUTAU_AI_DAILY_BUDGET:-200}
+      WebUtau__MaxGlobalQueuedJobs: ${WEBUTAU_MAX_GLOBAL_QUEUED:-16}
+      WebUtau__MaxActiveJobsPerGuest: ${WEBUTAU_MAX_ACTIVE_PER_GUEST:-1}
+      WebUtau__MaxQueuedJobsPerGuest: ${WEBUTAU_MAX_QUEUED_PER_GUEST:-1}
+      WebUtau__JobRetentionHours: ${WEBUTAU_JOB_RETENTION_HOURS:-1}
+      WebUtau__PostgresConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-webutau};Username=${POSTGRES_USER:-webutau};Password=${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
+      WebUtau__RedisConnectionString: redis:6379
+      WebUtau__S3Endpoint: ${WEBUTAU_S3_ENDPOINT:-http://minio:9000}
+      WebUtau__S3Bucket: ${WEBUTAU_S3_BUCKET:-webutau-artifacts}
+      WebUtau__S3AccessKey: ${WEBUTAU_S3_ACCESS_KEY:-minioadmin}
+      WebUtau__S3SecretKey: ${WEBUTAU_S3_SECRET_KEY:-minioadmin123}
+      WebUtau__S3Region: ${WEBUTAU_S3_REGION:-us-east-1}
+      WebUtau__S3ForcePathStyle: ${WEBUTAU_S3_FORCE_PATH_STYLE:-true}
+      LyricAI__ApiKey: ${LYRIC_AI_API_KEY:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+      target: ${WEBUTAU_WORKER_TARGET:-worker-cpu}
+      args:
+        ONNX_PROVIDER: ${WEBUTAU_ONNX_PROVIDER:-Cpu}
+    environment:
+      WebUtau__DeploymentMode: Internet
+      WebUtau__WorkerId: ${WEBUTAU_WORKER_ID:-worker-1}
+      WebUtau__WorkerAdminBindUrl: http://0.0.0.0:38520
+      WebUtau__RequireGpu: ${WEBUTAU_REQUIRE_GPU:-false}
+      WebUtau__MaxConcurrentJobs: ${WEBUTAU_WORKER_MAX_JOBS:-2}
+      WebUtau__MaxConcurrentPhraseRenders: ${WEBUTAU_WORKER_MAX_PHRASES:-1}
+      WebUtau__JobRetentionHours: ${WEBUTAU_JOB_RETENTION_HOURS:-1}
+      WebUtau__PostgresConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-webutau};Username=${POSTGRES_USER:-webutau};Password=${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
+      WebUtau__RedisConnectionString: redis:6379
+      WebUtau__S3Endpoint: ${WEBUTAU_S3_ENDPOINT:-http://minio:9000}
+      WebUtau__S3Bucket: ${WEBUTAU_S3_BUCKET:-webutau-artifacts}
+      WebUtau__S3AccessKey: ${WEBUTAU_S3_ACCESS_KEY:-minioadmin}
+      WebUtau__S3SecretKey: ${WEBUTAU_S3_SECRET_KEY:-minioadmin123}
+      WebUtau__S3Region: ${WEBUTAU_S3_REGION:-us-east-1}
+      WebUtau__S3ForcePathStyle: ${WEBUTAU_S3_FORCE_PATH_STYLE:-true}
+      VoicebanksPath: /voicebanks
+    volumes:
+      - ${WEBUTAU_VOICEBANKS_HOST_DIR:-../server/voicebanks}:/voicebanks:ro
+      - worker_tmp:/data/tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-webutau}
+      POSTGRES_USER: ${POSTGRES_USER:-webutau}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请设置 POSTGRES_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-webutau} -d ${POSTGRES_DB:-webutau}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # 可选本地对象存储（使用外部 Cloudflare R2 / AWS S3 时无需启用 --profile minio）
+  minio:
+    image: minio/minio:latest
+    profiles: ["minio"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${WEBUTAU_S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${WEBUTAU_S3_SECRET_KEY:-minioadmin123}
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:
+  worker_tmp:

@@ -1,0 +1,20 @@
+# NVIDIA L4 GPU 生产覆盖配置：
+# docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.gpu.yml --profile minio up -d --build
+services:
+  worker:
+    build:
+      target: worker-gpu
+      args:
+        ONNX_PROVIDER: Cuda
+    environment:
+      WebUtau__RequireGpu: "true"
+      MELODY_ONNX_RUNNER: CUDA
+      WebUtau__MaxConcurrentJobs: ${WEBUTAU_WORKER_MAX_JOBS:-2}
+      WebUtau__MaxConcurrentPhraseRenders: ${WEBUTAU_WORKER_MAX_PHRASES:-1}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

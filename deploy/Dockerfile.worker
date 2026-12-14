@@ -1,0 +1,77 @@
+# syntax=docker/dockerfile:1.7
+ARG ONNX_PROVIDER=Cpu
+
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG ONNX_PROVIDER=Cpu
+WORKDIR /src
+
+COPY OpenUtau/OpenUtau.Core/OpenUtau.Core.csproj OpenUtau/OpenUtau.Core/
+COPY OpenUtau/OpenUtau.Plugin.Builtin/OpenUtau.Plugin.Builtin.csproj OpenUtau/OpenUtau.Plugin.Builtin/
+COPY server/WebUtau.ServiceCore/WebUtau.ServiceCore.csproj server/WebUtau.ServiceCore/
+COPY server/DiffSingerWorker/DiffSingerWorker.csproj server/DiffSingerWorker/
+
+RUN dotnet restore server/DiffSingerWorker/DiffSingerWorker.csproj \
+    -p:TargetFramework=net10.0 \
+    -p:OnnxProvider=${ONNX_PROVIDER}
+
+COPY OpenUtau/ OpenUtau/
+COPY server/WebUtau.ServiceCore/ server/WebUtau.ServiceCore/
+COPY server/DiffSingerWorker/ server/DiffSingerWorker/
+
+RUN dotnet publish server/DiffSingerWorker/DiffSingerWorker.csproj \
+    -c Release \
+    -p:TargetFramework=net10.0 \
+    -p:OnnxProvider=${ONNX_PROVIDER} \
+    -o /app/publish \
+    --no-restore
+
+# CPU 运行镜像（本机/无 GPU 测试）
+FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS worker-cpu
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends curl libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /app/publish .
+RUN mkdir -p /data/tmp /home/app/.local/share/OpenUtau && chown -R app:app /data /home/app
+
+ENV HOME=/home/app \
+    WebUtau__DeploymentMode=Internet \
+    WebUtau__RequireGpu=false \
+    MELODY_ONNX_RUNNER=CPU \
+    VoicebanksPath=/voicebanks
+
+USER app
+EXPOSE 38520
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:38520/readyz || exit 1
+ENTRYPOINT ["dotnet", "DiffSingerWorker.dll"]
+
+# NVIDIA L4 CUDA 12.8 + cuDNN 9 生产镜像
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu24.04 AS worker-gpu
+WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl libicu74 libssl3t64 zlib1g libgomp1 \
+    && curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
+    && bash /tmp/dotnet-install.sh --channel 10.0 --runtime aspnetcore --install-dir /usr/share/dotnet \
+    && ln -sf /usr/share/dotnet/dotnet /usr/bin/dotnet \
+    && rm -f /tmp/dotnet-install.sh \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN useradd --create-home --shell /usr/sbin/nologin app \
+    && mkdir -p /data/tmp /home/app/.local/share/OpenUtau \
+    && chown -R app:app /data /home/app
+
+COPY --from=build /app/publish .
+ENV HOME=/home/app \
+    DOTNET_ROOT=/usr/share/dotnet \
+    LD_LIBRARY_PATH=/app/runtimes/linux-x64/native:/usr/local/cuda/lib64:/usr/lib/x86_64-linux-gnu \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    WebUtau__DeploymentMode=Internet \
+    WebUtau__RequireGpu=true \
+    MELODY_ONNX_RUNNER=CUDA \
+    VoicebanksPath=/voicebanks
+
+USER app
+EXPOSE 38520
+HEALTHCHECK --interval=15s --timeout=5s --start-period=45s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:38520/readyz || exit 1
+ENTRYPOINT ["dotnet", "DiffSingerWorker.dll"]
