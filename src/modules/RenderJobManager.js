@@ -16,16 +16,19 @@ const POLL_INTERVAL_RENDERING_MS = 900
 const POLL_INTERVAL_LOCAL_MS = 500
 const HIDDEN_BACKOFF_MULTIPLIER = 3
 const MAX_POLL_INTERVAL_MS = 15_000
+const MAX_CONCURRENT_PHRASE_DOWNLOADS = IS_INTERNET_MODE ? 4 : 8
 
 class RenderJobManager {
   constructor() {
     this._pollingTimer = null
     this._knownCompleted = new Set()
     this._downloadsInFlight = new Map()
+    this._downloadQueue = []
     this._interactiveEditBlocks = new Map()
     this._nextInteractiveEditBlockId = 1
     this._jobStatus = null
     this._rebuilt = false
+    this._pitchLoaded = false
     this._generation = 0
     this._pollInFlight = false
     // 心跳定时器：submitMidi 启动，reset / 404 响应 / 进入终态时停掉。
@@ -44,8 +47,10 @@ class RenderJobManager {
     this._jobStatus = null
     this._knownCompleted.clear()
     this._downloadsInFlight.clear()
+    this._downloadQueue = []
     this._interactiveEditBlocks.clear()
     this._rebuilt = false
+    this._pitchLoaded = false
     this._startPolling()
     this._startHeartbeat(jobId)
     eventBus.emit(EVENTS.JOB_SUBMITTED, { jobId })
@@ -101,6 +106,8 @@ class RenderJobManager {
     }
     this._knownCompleted = validCompleted
     this._downloadsInFlight.clear()
+    this._downloadQueue = []
+    this._pitchLoaded = true
     console.log(`${M} 编辑后重启 | 世代=${oldGen}→${this._generation}, 已完成集合=${oldSize}→${validCompleted.size}, 新句数=${newPhraseCount}`)
     this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
@@ -130,6 +137,8 @@ class RenderJobManager {
     for (const idx of affected) {
       this._downloadsInFlight.delete(idx)
     }
+    this._downloadQueue = this._downloadQueue.filter((item) => !affected.has(item.phraseInfo.index))
+    this._pitchLoaded = true
     this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
   }
@@ -138,6 +147,7 @@ class RenderJobManager {
     const oldGen = this._generation
     this._generation++
     this._downloadsInFlight.clear()
+    this._downloadQueue = []
     console.log(`${M} 世代递增 | ${oldGen}→${this._generation}`)
   }
 
@@ -146,8 +156,10 @@ class RenderJobManager {
     this._generation++
     this._knownCompleted.clear()
     this._downloadsInFlight.clear()
+    this._downloadQueue = []
     this._interactiveEditBlocks.clear()
     this._rebuilt = false
+    this._pitchLoaded = false
     this._jobStatus = null
     phonemeTimingStore.clear()
     this.stopPolling()
@@ -348,8 +360,8 @@ class RenderJobManager {
           phraseStore.rebuildFromBackend(phrases)
           this._rebuilt = true
           console.log(`${M} 首次后端分句完成 | 句数=${phrases.length}`)
-          // 异步获取音高数据（不阻塞轮询）
-          this._fetchPitch()
+          // 优先获取音高与音素时机数据（避免被批量短语 WAV 下载抢占带宽）
+          this._fetchPitch(gen)
           this._fetchPhonemeTimings(gen)
         }
       }
@@ -369,8 +381,9 @@ class RenderJobManager {
         if (inFlightHash && inFlightHash !== expectedHash) {
           this._downloadsInFlight.delete(phraseInfo.index)
         }
-        this._downloadAndCache(phraseInfo, expectedHash)
+        this._enqueuePhraseDownload(phraseInfo, expectedHash)
       }
+      this._drainPhraseDownloadQueue()
 
       // 兜底：如果后端把 job 标成 completed 但 phrase 层面全部失败（历史 backend
       // 可能出现这种状态），按失败处理，避免前端 overlay 挂住。
@@ -538,21 +551,65 @@ class RenderJobManager {
       if (this._downloadsInFlight.get(phraseInfo.index) === expectedHash) {
         this._downloadsInFlight.delete(phraseInfo.index)
       }
+      this._drainPhraseDownloadQueue()
     }
   }
 
-  async _fetchPitch() {
+  _enqueuePhraseDownload(phraseInfo, expectedHash) {
+    const existing = this._downloadQueue.find((item) => item.phraseInfo.index === phraseInfo.index)
+    if (existing) {
+      existing.phraseInfo = phraseInfo
+      existing.expectedHash = expectedHash
+      return
+    }
+    this._downloadQueue.push({ phraseInfo, expectedHash })
+  }
+
+  _drainPhraseDownloadQueue() {
+    if (!this._pitchLoaded && this._rebuilt) return
+    while (this._downloadsInFlight.size < MAX_CONCURRENT_PHRASE_DOWNLOADS && this._downloadQueue.length > 0) {
+      const next = this._downloadQueue.shift()
+      if (!next) break
+      const { phraseInfo, expectedHash } = next
+      if (renderCache.isValid(phraseInfo.index, expectedHash)) {
+        this._knownCompleted.add(phraseInfo.index)
+        continue
+      }
+      if (this._downloadsInFlight.get(phraseInfo.index) === expectedHash) continue
+      this._downloadAndCache(phraseInfo, expectedHash)
+    }
+  }
+
+  async _fetchPitch(gen = this._generation, attempt = 0) {
     const jobId = phraseStore.getJobId()
     if (!jobId) return
     try {
       const pitchData = await renderApi.getPitch(jobId)
+      if (gen !== this._generation || jobId !== phraseStore.getJobId()) return
+      this._pitchLoaded = true
       phraseStore.setPitchData(pitchData)
+      this._drainPhraseDownloadQueue()
     } catch (error) {
-      console.warn(`${M} 音高数据获取失败 | ${error.message}`)
+      if (gen !== this._generation || jobId !== phraseStore.getJobId()) return
+      const status = error?.status || 0
+      const retryable = !status || status === 409 || status === 429 || status >= 500
+      if (retryable && attempt < 3) {
+        const delayMs = 800 * (2 ** attempt)
+        console.warn(`${M} 音高数据获取失败，将在 ${delayMs}ms 后重试(${attempt + 1}/3) | ${error?.message || error}`)
+        setTimeout(() => {
+          if (gen === this._generation && jobId === phraseStore.getJobId()) {
+            this._fetchPitch(gen, attempt + 1)
+          }
+        }, delayMs)
+        return
+      }
+      this._pitchLoaded = true
+      this._drainPhraseDownloadQueue()
+      console.warn(`${M} 音高数据获取失败（已达重试上限） | ${error?.message || error}`)
     }
   }
 
-  async _fetchPhonemeTimings(gen = this._generation) {
+  async _fetchPhonemeTimings(gen = this._generation, attempt = 0) {
     const jobId = phraseStore.getJobId()
     if (!jobId) return
     try {
@@ -560,7 +617,20 @@ class RenderJobManager {
       if (gen !== this._generation || jobId !== phraseStore.getJobId()) return
       phonemeTimingStore.setSnapshot(snapshot)
     } catch (error) {
-      if (gen === this._generation && jobId === phraseStore.getJobId()) phonemeTimingStore.clear()
+      if (gen !== this._generation || jobId !== phraseStore.getJobId()) return
+      const status = error?.status || 0
+      const retryable = !status || status === 409 || status === 429 || status >= 500
+      if (retryable && attempt < 2) {
+        const delayMs = 1000 * (attempt + 1)
+        console.warn(`${M} 音素时机数据获取失败，将在 ${delayMs}ms 后重试(${attempt + 1}/2) | ${error?.message || error}`)
+        setTimeout(() => {
+          if (gen === this._generation && jobId === phraseStore.getJobId()) {
+            this._fetchPhonemeTimings(gen, attempt + 1)
+          }
+        }, delayMs)
+        return
+      }
+      phonemeTimingStore.clear()
       console.warn(`${M} 音素时机数据获取失败 | ${error?.message || error}`)
     }
   }

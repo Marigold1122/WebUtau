@@ -2,6 +2,7 @@ import { IS_INTERNET_MODE, RENDER_API_BASE_URL, buildRenderApiUrl } from '../con
 import { assertValidPhonemeTimingEditRequest } from '../shared/phonemeTimingContract.js'
 
 const STATUS_TIMEOUT_MS = 15_000
+const PAYLOAD_TIMEOUT_MS = 45_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 
 let _audioCtx = null
@@ -126,11 +127,11 @@ const renderApi = {
     }, HEARTBEAT_TIMEOUT_MS)
   },
   async getPitch(jobId) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {}, STATUS_TIMEOUT_MS)
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {}, PAYLOAD_TIMEOUT_MS)
     return _parseJsonResponse(response, 'getPitch failed')
   },
   async getPhonemeTimings(jobId) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {}, STATUS_TIMEOUT_MS)
+    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {}, PAYLOAD_TIMEOUT_MS)
     return _parseJsonResponse(response, 'getPhonemeTimings failed')
   },
   async applyPhonemeTimingEdit(jobId, edit) {

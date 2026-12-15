@@ -142,6 +142,8 @@ export function createHostBridgeHandlers({
     },
     onRenderComplete(snapshot) {
       if (!snapshot?.trackId || !taskCoordinator.markRenderCompleted(snapshot.trackId, snapshot)) return
+      const trackBefore = store.getTrack(snapshot.trackId)
+      const wasGateWaiting = getActiveGateTrackId() === snapshot.trackId && !isTrackPrepReady(trackBefore)
       store.replaceVoiceSnapshot(snapshot.trackId, snapshot)
       vocalManifestController?.markRenderComplete(snapshot.trackId, snapshot)
       store.updateTrackRenderState(snapshot.trackId, {
@@ -152,9 +154,19 @@ export function createHostBridgeHandlers({
       })
       if (hasPredictedPitch(snapshot)) {
         store.updateTrackPrepState(snapshot.trackId, { status: 'ready', progress: 100, error: null })
+      } else if (wasGateWaiting) {
+        store.updateTrackPrepState(snapshot.trackId, { status: 'failed', error: '音高数据获取超时，请重试' })
       }
       render('bridge-render-complete')
       view.setStatus(t('hostStatus.render_done_for', { name: getTrackName(store, snapshot.trackId) }))
+      if (wasGateWaiting) {
+        if (hasPredictedPitch(snapshot)) {
+          view.updateTrackSynthesisOverlay(buildPredictionOverlayText(100), 1)
+          prepWaiters.resolve(snapshot.trackId, { ok: true, snapshot })
+        } else {
+          prepWaiters.resolve(snapshot.trackId, { ok: false, error: '音高数据获取超时，请重试' })
+        }
+      }
     },
     onRenderFailed(payload) {
       if (!payload?.trackId || !taskCoordinator.markFailed(payload.trackId, payload.error || '未知错误', payload.jobId)) return
