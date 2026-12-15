@@ -66,3 +66,40 @@ test('handlePhraseReady downloads a new asset when an available phrase gets a ne
   assert.equal(store.track.vocalManifest.phraseStates[0].inputHash, 'h0|phoneme:v2')
   assert.equal(store.track.vocalManifest.phraseStates[0].status, 'available')
 })
+
+test('prioritizePhraseDownload jumps missing phrase to front and notifies onPhraseAvailable', async () => {
+  const track = {
+    id: 'track-1',
+    revision: 0,
+    vocalManifest: {
+      ...createVocalRenderManifest(),
+      jobId: 'job-1',
+      status: 'completed',
+      phraseStates: [
+        { phraseIndex: 4, inputHash: 'h4', status: 'rendering', startMs: 40000, durationMs: 1600 },
+      ],
+    },
+  }
+  const store = createStore(track)
+  const availableEvents = []
+  let attempts = 0
+  const controller = new VocalManifestController({
+    store,
+    assetRegistry: {
+      hasAsset: () => false,
+      ensurePhraseAsset: async (ref) => {
+        attempts += 1
+        return { ...ref, buffer: {} }
+      },
+    },
+    onPhraseAvailable: (evt) => availableEvents.push(evt),
+  })
+
+  const scheduled = controller.prioritizePhraseDownload('track-1', 4)
+  assert.equal(scheduled, true)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(attempts, 1)
+  assert.equal(availableEvents.length, 1)
+  assert.equal(availableEvents[0].phraseIndex, 4)
+  assert.equal(store.track.vocalManifest.phraseStates[0].status, 'available')
+})

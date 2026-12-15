@@ -117,6 +117,10 @@ export function createHostBridgeHandlers({
     },
     onPhraseReady(payload) {
       if (!payload?.trackId || !matchesTrackJob(store, payload.trackId, payload.jobId)) return
+      if (typeof vocalManifestController?.enqueuePhraseReady === 'function') {
+        vocalManifestController.enqueuePhraseReady(payload)
+        return
+      }
       Promise.resolve(vocalManifestController?.handlePhraseReady(payload))
         .then(() => {
           const resumeDecision = playbackMode.handlePhraseReady(payload.phraseIndex, payload.jobId)

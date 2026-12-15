@@ -59,16 +59,23 @@ function buildPendingPhraseSyncKey({ trackId, jobId, phraseIndex, inputHash = nu
   ].join(':')
 }
 
+const MAX_CONCURRENT_PHRASE_SYNCS = 4
+const MAX_PHRASE_SYNC_RETRIES = 3
+
 export class VocalManifestController {
-  constructor({ store, assetRegistry, logger = null } = {}) {
+  constructor({ store, assetRegistry, logger = null, onPhraseAvailable = null } = {}) {
     this.store = store
     this.assetRegistry = assetRegistry
     this.logger = logger
+    this.onPhraseAvailable = onPhraseAvailable
     this.pendingPhraseSyncs = new Set()
+    this.syncQueue = []
+    this.activeSyncCount = 0
   }
 
   resetProjectAssets() {
     this.pendingPhraseSyncs.clear()
+    this.syncQueue = []
     this.assetRegistry.reset()
   }
 
@@ -179,22 +186,28 @@ export class VocalManifestController {
     if (!track) return false
     const manifest = track.vocalManifest
     if (!manifest?.jobId || manifest.jobId !== payload.jobId || !Number.isInteger(payload.phraseIndex)) return false
-    if (isPhraseStateAvailableForPayload(getManifestPhraseState(manifest, payload.phraseIndex), payload)) return false
-
+    const existingPhrase = getManifestPhraseState(manifest, payload.phraseIndex)
     const phraseRef = {
       trackId: track.id,
       revision: manifest.revision || 0,
       jobId: manifest.jobId,
       phraseIndex: payload.phraseIndex,
-      inputHash: payload.inputHash || null,
-      startMs: payload.startMs,
-      durationMs: payload.durationMs,
+      inputHash: payload.inputHash || existingPhrase?.inputHash || null,
+      startMs: payload.startMs ?? existingPhrase?.startMs,
+      durationMs: payload.durationMs ?? existingPhrase?.durationMs,
+    }
+    if (isPhraseStateAvailableForPayload(existingPhrase, phraseRef) && this.assetRegistry.hasAsset?.(phraseRef) !== false) {
+      this.onPhraseAvailable?.({ trackId: track.id, jobId: phraseRef.jobId, phraseIndex: phraseRef.phraseIndex })
+      return false
     }
 
     const asset = await this.assetRegistry.ensurePhraseAsset(phraseRef)
     const freshTrack = this.store.getTrack(track.id)
     if (!freshTrack?.vocalManifest || freshTrack.vocalManifest.jobId !== phraseRef.jobId) return false
-    if (isPhraseStateAvailableForPayload(getManifestPhraseState(freshTrack.vocalManifest, phraseRef.phraseIndex), phraseRef)) return false
+    if (isPhraseStateAvailableForPayload(getManifestPhraseState(freshTrack.vocalManifest, phraseRef.phraseIndex), phraseRef)) {
+      this.onPhraseAvailable?.({ trackId: track.id, jobId: phraseRef.jobId, phraseIndex: phraseRef.phraseIndex })
+      return false
+    }
 
     const nextManifest = markManifestPhraseAvailable(freshTrack.vocalManifest, {
       phraseIndex: phraseRef.phraseIndex,
@@ -202,16 +215,18 @@ export class VocalManifestController {
       startMs: asset.startMs,
       durationMs: asset.durationMs,
     })
-    if (manifestsEquivalent(freshTrack.vocalManifest, nextManifest)) return false
-    this.store.replaceTrackVocalManifest(track.id, nextManifest)
-    this._logManifest('HostVocalManifest updated', track.id, nextManifest)
-    return true
+    const changed = !manifestsEquivalent(freshTrack.vocalManifest, nextManifest)
+    if (changed) {
+      this.store.replaceTrackVocalManifest(track.id, nextManifest)
+      this._logManifest('HostVocalManifest updated', track.id, nextManifest)
+    }
+    this.onPhraseAvailable?.({ trackId: track.id, jobId: phraseRef.jobId, phraseIndex: phraseRef.phraseIndex })
+    return changed
   }
 
   markRenderComplete(trackId, snapshot = null) {
     const track = this.store.getTrack(trackId)
     if (!track) return null
-    this._clearPendingPhraseSyncs(trackId)
     let manifest = syncManifestWithPhrases(track.vocalManifest, resolveTrackPhrases(track, snapshot), track.revision || 0)
     manifest = attachManifestJob(manifest, snapshot?.jobId || track.jobRef?.jobId || null)
     manifest = {
@@ -220,7 +235,50 @@ export class VocalManifestController {
     }
     this.store.replaceTrackVocalManifest(track.id, manifest)
     this._logManifest('HostVocalManifest updated', track.id, manifest)
+    // 补齐任何在渲染完成时尚未下载完毕或之前失败的短语
+    if (manifest.jobId) {
+      ;(manifest.phraseStates || [])
+        .filter((phraseState) => phraseState?.status !== 'available')
+        .forEach((phraseState) => {
+          this._schedulePhraseReadySync(track.id, manifest.jobId, phraseState)
+        })
+    }
     return manifest
+  }
+
+  enqueuePhraseReady(payload = {}) {
+    if (!payload?.trackId || !payload?.jobId || !Number.isInteger(payload?.phraseIndex)) return false
+    this._schedulePhraseReadySync(payload.trackId, payload.jobId, payload)
+    return true
+  }
+
+  prioritizePhraseDownload(trackId, phraseIndex, fallbackEntry = null) {
+    if (!trackId || !Number.isInteger(phraseIndex)) return false
+    const track = this.store.getTrack(trackId)
+    const manifest = track?.vocalManifest
+    const jobId = manifest?.jobId || fallbackEntry?.jobId || null
+    if (!jobId) return false
+    const phraseState = getManifestPhraseState(manifest, phraseIndex) || {
+      phraseIndex,
+      inputHash: fallbackEntry?.inputHash || null,
+      startMs: fallbackEntry?.startMs ?? null,
+      durationMs: fallbackEntry?.durationMs ?? null,
+    }
+    const phraseRef = {
+      trackId,
+      revision: manifest?.revision || 0,
+      jobId,
+      phraseIndex,
+      inputHash: phraseState.inputHash || fallbackEntry?.inputHash || null,
+      startMs: phraseState.startMs ?? fallbackEntry?.startMs,
+      durationMs: phraseState.durationMs ?? fallbackEntry?.durationMs,
+    }
+    if (this.assetRegistry.hasAsset?.(phraseRef)) {
+      this.onPhraseAvailable?.({ trackId, jobId, phraseIndex })
+      return true
+    }
+    this._schedulePhraseReadySync(trackId, jobId, phraseRef, { highPriority: true })
+    return true
   }
 
   markRenderFailed(trackId, error) {
@@ -233,39 +291,87 @@ export class VocalManifestController {
     return manifest
   }
 
-  _schedulePhraseReadySync(trackId, jobId, phraseState = {}) {
+  _schedulePhraseReadySync(trackId, jobId, phraseState = {}, { highPriority = false, attempt = 0 } = {}) {
     if (!trackId || !jobId || !Number.isInteger(phraseState?.phraseIndex)) return
     const track = this.store.getTrack(trackId)
     if (!track) return
-    if (getManifestPhraseState(track.vocalManifest, phraseState.phraseIndex)?.status === 'available') return
+    const existing = getManifestPhraseState(track.vocalManifest, phraseState.phraseIndex)
+    const phraseRef = {
+      trackId,
+      revision: track.vocalManifest?.revision || 0,
+      jobId,
+      phraseIndex: phraseState.phraseIndex,
+      inputHash: phraseState.inputHash || existing?.inputHash || null,
+      startMs: phraseState.startMs ?? existing?.startMs,
+      durationMs: phraseState.durationMs ?? existing?.durationMs,
+    }
+    if (existing?.status === 'available' && this.assetRegistry.hasAsset?.(phraseRef) !== false) return
 
     const syncKey = buildPendingPhraseSyncKey({
       trackId,
       jobId,
-      phraseIndex: phraseState.phraseIndex,
-      inputHash: phraseState.inputHash || null,
+      phraseIndex: phraseRef.phraseIndex,
+      inputHash: phraseRef.inputHash,
     })
-    if (this.pendingPhraseSyncs.has(syncKey)) return
-    this.pendingPhraseSyncs.add(syncKey)
 
-    this.handlePhraseReady({
-      trackId,
-      jobId,
-      phraseIndex: phraseState.phraseIndex,
-      inputHash: phraseState.inputHash,
-      startMs: phraseState.startMs,
-      durationMs: phraseState.durationMs,
-    })
-      .catch((error) => {
-        this.logger?.info?.('HostVocalAssetRegistry phrase sync failed', {
-          trackId,
-          phraseIndex: phraseState.phraseIndex,
-          error: error?.message || String(error),
+    const queuedIdx = this.syncQueue.findIndex((item) => item.syncKey === syncKey)
+    if (queuedIdx >= 0) {
+      if (highPriority && queuedIdx > 0) {
+        const [item] = this.syncQueue.splice(queuedIdx, 1)
+        this.syncQueue.unshift(item)
+      }
+      this._drainSyncQueue()
+      return
+    }
+    if (this.pendingPhraseSyncs.has(syncKey)) return
+
+    const task = { syncKey, trackId, jobId, phraseState: phraseRef, attempt }
+    if (highPriority) this.syncQueue.unshift(task)
+    else this.syncQueue.push(task)
+    this._drainSyncQueue()
+  }
+
+  _drainSyncQueue() {
+    while (this.activeSyncCount < MAX_CONCURRENT_PHRASE_SYNCS && this.syncQueue.length > 0) {
+      const task = this.syncQueue.shift()
+      if (!task) break
+      if (this.pendingPhraseSyncs.has(task.syncKey)) continue
+      this.pendingPhraseSyncs.add(task.syncKey)
+      this.activeSyncCount += 1
+
+      this.handlePhraseReady({
+        trackId: task.trackId,
+        jobId: task.jobId,
+        phraseIndex: task.phraseState.phraseIndex,
+        inputHash: task.phraseState.inputHash,
+        startMs: task.phraseState.startMs,
+        durationMs: task.phraseState.durationMs,
+      })
+        .catch((error) => {
+          this.logger?.info?.('HostVocalAssetRegistry phrase sync failed', {
+            trackId: task.trackId,
+            phraseIndex: task.phraseState.phraseIndex,
+            attempt: task.attempt,
+            error: error?.message || String(error),
+          })
+          if (task.attempt < MAX_PHRASE_SYNC_RETRIES) {
+            const delayMs = 600 * (2 ** task.attempt)
+            setTimeout(() => {
+              const latest = this.store.getTrack(task.trackId)
+              if (latest?.vocalManifest?.jobId !== task.jobId) return
+              this._schedulePhraseReadySync(task.trackId, task.jobId, task.phraseState, {
+                highPriority: true,
+                attempt: task.attempt + 1,
+              })
+            }, delayMs)
+          }
         })
-      })
-      .finally(() => {
-        this.pendingPhraseSyncs.delete(syncKey)
-      })
+        .finally(() => {
+          this.pendingPhraseSyncs.delete(task.syncKey)
+          this.activeSyncCount = Math.max(0, this.activeSyncCount - 1)
+          this._drainSyncQueue()
+        })
+    }
   }
 
   _clearPendingPhraseSyncs(trackId) {
@@ -274,6 +380,7 @@ export class VocalManifestController {
     for (const syncKey of this.pendingPhraseSyncs) {
       if (syncKey.startsWith(prefix)) this.pendingPhraseSyncs.delete(syncKey)
     }
+    this.syncQueue = this.syncQueue.filter((item) => item.trackId !== trackId)
   }
 
   _logManifest(message, trackId, manifest) {

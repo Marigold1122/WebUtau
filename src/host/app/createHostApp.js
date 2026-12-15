@@ -343,7 +343,17 @@ export function createHostApp() {
     logger,
     audioGraph: projectAudioGraph,
   })
-  const vocalManifestController = new VocalManifestController({ store, assetRegistry: vocalAssetRegistry, logger })
+  const vocalManifestController = new VocalManifestController({
+    store,
+    assetRegistry: vocalAssetRegistry,
+    logger,
+    onPhraseAvailable: ({ phraseIndex, jobId } = {}) => {
+      const resumeDecision = playbackMode.handlePhraseReady(phraseIndex, jobId)
+      if (resumeDecision.action === 'resume') {
+        void startProjectPlaybackWithModeSync()
+      }
+    },
+  })
   const vocalScheduler = new HostVocalScheduler(vocalAssetRegistry, {
     logger,
     onPhraseMiss: (entry) => phraseMissHandler(entry),
@@ -423,7 +433,7 @@ export function createHostApp() {
       }
     }, 250)
   }
-  const phraseMissHandler = createPhraseMissHandler({ playbackMode, transportCoordinator, runtimeTransportSync, taskRemoteGateway, view, logger })
+  const phraseMissHandler = createPhraseMissHandler({ playbackMode, transportCoordinator, runtimeTransportSync, taskRemoteGateway, vocalManifestController, view, logger })
   voiceConversionController = new TrackVoiceConversionController({
     store,
     renderOutputGateway: new RenderOutputGateway(),

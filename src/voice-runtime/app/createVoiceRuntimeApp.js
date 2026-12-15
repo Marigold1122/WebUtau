@@ -138,6 +138,10 @@ function loadSnapshotIntoRuntime(snapshot) {
 export function createVoiceRuntimeApp(callbacks = {}) {
   const refs = getRuntimeRefs()
   const embedded = getEmbeddedMode()
+  if (embedded) {
+    // 宿主嵌入模式下由 HostVocalAssetRegistry 统一拉取和解码短语 WAV，避免双倍网络与解码开销
+    renderJobManager.setSkipAudioDownload(true)
+  }
   const state = {
     embedded,
     trackId: null,

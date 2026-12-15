@@ -29,6 +29,7 @@ class RenderJobManager {
     this._jobStatus = null
     this._rebuilt = false
     this._pitchLoaded = false
+    this._skipAudioDownload = false
     this._generation = 0
     this._pollInFlight = false
     // 心跳定时器：submitMidi 启动，reset / 404 响应 / 进入终态时停掉。
@@ -38,6 +39,10 @@ class RenderJobManager {
     this._heartbeatJobId = null
     this._eventSource = null
     this._pollingActive = false
+  }
+
+  setSkipAudioDownload(skip) {
+    this._skipAudioDownload = Boolean(skip)
   }
 
   async submitMidi(midiFile, singerId, language, options = {}) {
@@ -501,6 +506,22 @@ class RenderJobManager {
 
   async _downloadAndCache(phraseInfo, expectedHash = this._getExpectedPhraseHash(phraseInfo.index), attempt = 0) {
     const gen = this._generation
+    if (this._skipAudioDownload) {
+      const timeInfo = {
+        startMs: phraseInfo.startMs,
+        durationMs: phraseInfo.durationMs,
+      }
+      renderCache.set(phraseInfo.index, { hostManaged: true }, expectedHash, timeInfo)
+      this._knownCompleted.add(phraseInfo.index)
+      eventBus.emit(EVENTS.RENDER_COMPLETE, {
+        phraseIndex: phraseInfo.index,
+        inputHash: expectedHash,
+        startMs: phraseInfo.startMs,
+        durationMs: phraseInfo.durationMs,
+        audioBuffer: null,
+      })
+      return
+    }
     this._downloadsInFlight.set(phraseInfo.index, expectedHash)
 
     try {

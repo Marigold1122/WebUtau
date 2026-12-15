@@ -1,5 +1,7 @@
-import { buildRenderApiUrl } from '../../config/serviceEndpoints.js'
+import { IS_INTERNET_MODE, RENDER_API_BASE_URL, buildRenderApiUrl } from '../../config/serviceEndpoints.js'
 import { getToneRawContext } from '../audio/instruments/toneRuntime.js'
+
+const PHRASE_FETCH_TIMEOUT_MS = 30_000
 
 function buildAssetKey(ref = {}) {
   return [
@@ -19,15 +21,24 @@ function buildPhraseDownloadUrl(jobId, phraseIndex, versionKey = null) {
 }
 
 async function fetchPhraseBuffer(jobId, phraseIndex, versionKey = null) {
-  const response = await fetch(buildPhraseDownloadUrl(jobId, phraseIndex, versionKey), {
-    cache: 'no-store',
-  })
-  if (!response.ok) {
-    throw new Error(`phrase download failed: ${response.status}`)
+  const credentials = IS_INTERNET_MODE && RENDER_API_BASE_URL ? 'include' : 'same-origin'
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null
+  const timer = controller ? setTimeout(() => controller.abort(), PHRASE_FETCH_TIMEOUT_MS) : null
+  try {
+    const response = await fetch(buildPhraseDownloadUrl(jobId, phraseIndex, versionKey), {
+      cache: 'no-store',
+      credentials,
+      ...(controller ? { signal: controller.signal } : {}),
+    })
+    if (!response.ok) {
+      throw new Error(`phrase download failed: ${response.status}`)
+    }
+    const arrayBuffer = await response.arrayBuffer()
+    const rawContext = await getToneRawContext()
+    return rawContext.decodeAudioData(arrayBuffer)
+  } finally {
+    if (timer) clearTimeout(timer)
   }
-  const arrayBuffer = await response.arrayBuffer()
-  const rawContext = await getToneRawContext()
-  return rawContext.decodeAudioData(arrayBuffer)
 }
 
 export class HostVocalAssetRegistry {

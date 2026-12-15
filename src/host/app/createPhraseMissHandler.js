@@ -6,6 +6,7 @@ export function createPhraseMissHandler({
   transportCoordinator,
   runtimeTransportSync,
   taskRemoteGateway,
+  vocalManifestController = null,
   view,
   logger = null,
 }) {
@@ -32,6 +33,9 @@ export function createPhraseMissHandler({
       view?.showPlaybackToast?.(PHRASE_MISS_TOAST)
     }
     // already-buffering: 不做额外操作
+
+    // 宿主侧立刻插队下载（或重试）缺失短语；若后端已渲染完成，下载完毕即自动恢复播放
+    vocalManifestController?.prioritizePhraseDownload?.(entry?.trackId || null, phraseIndex, entry)
 
     // 两种模式都向后端请求优先渲染
     taskRemoteGateway
