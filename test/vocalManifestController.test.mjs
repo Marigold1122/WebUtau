@@ -103,3 +103,35 @@ test('prioritizePhraseDownload jumps missing phrase to front and notifies onPhra
   assert.equal(availableEvents[0].phraseIndex, 4)
   assert.equal(store.track.vocalManifest.phraseStates[0].status, 'available')
 })
+
+for (const change of ['revision', 'inputHash']) {
+  test(`在途下载遇到 ${change} 变化时禁止写回和续播`, async () => {
+    const manifest = createVocalRenderManifest({ jobId: 'j', phrases: [{ inputHash: 'a' }] })
+    const store = createStore({ id: 't', vocalManifest: manifest })
+    const controller = new VocalManifestController({
+      store, assetRegistry: { ensurePhraseAsset: async () => ({ buffer: {} }) },
+      onPhraseAvailable: () => assert.fail('过期音频触发续播'),
+    })
+    const result = controller.handlePhraseReady({ trackId: 't', jobId: 'j', phraseIndex: 0, inputHash: 'a' })
+    if (change === 'revision') manifest.revision++
+    else manifest.phraseStates[0].inputHash = 'b'
+    assert.equal(await result, false)
+    assert.equal(store.track.vocalManifest.phraseStates[0].status, 'pending')
+  })
+}
+
+test('短语下载重试三次后仅通知一次失败', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const store = createStore({ id: 't', vocalManifest: createVocalRenderManifest({ jobId: 'j', phrases: [{}] }) })
+  const failures = []
+  const error = new Error('下载失败')
+  const registry = { ensurePhraseAsset: t.mock.fn(async () => { throw error }) }
+  const controller = new VocalManifestController({ store, assetRegistry: registry, onPhraseFailed: (evt) => failures.push(evt) })
+  controller.prioritizePhraseDownload('t', 0)
+  for (const delay of [600, 1200, 2400, 4800]) {
+    await new Promise(setImmediate)
+    t.mock.timers.tick(delay)
+  }
+  assert.equal(registry.ensurePhraseAsset.mock.callCount(), 4)
+  assert.deepEqual(failures, [{ trackId: 't', jobId: 'j', phraseIndex: 0, error }])
+})

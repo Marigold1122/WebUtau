@@ -28,6 +28,8 @@ import { DAILY_LIMIT_DEFAULT, getQuotaSnapshot } from '../ai/lyricUsageQuota.js'
 import { flattenSnapshotNotes } from '../ai/syllableAdjustments.js'
 import { openLyricAIKeyDialog } from './LyricAIKeyDialog.js'
 import { openOfficialLyricsDialog } from './OfficialLyricsDialog.js'
+import { katakanaToHiragana, splitMorae } from '../util/kanaMora.js'
+import { IS_INTERNET_MODE } from '../../config/serviceEndpoints.js'
 import { t } from '../../i18n/index.js'
 
 // 自然文本里的书写分隔符，不参与演唱。把它们当 lyric 发给后端，phonemizer
@@ -380,9 +382,18 @@ export class QuickLyricPanel {
         : t('quickLyric.ai.store_browser')
       this._aiQuotaEl.textContent = t('quickLyric.ai.quota_using_user_key', { store: where })
       this._aiQuotaEl.classList.add('is-unlimited')
+      this._aiQuotaEl.classList.remove('is-low')
+      if (this._aiBtnGenerate) this._aiBtnGenerate.disabled = this._aiBusy
       return
     }
     this._aiQuotaEl.classList.remove('is-unlimited')
+    if (IS_INTERNET_MODE) {
+      this._aiQuotaEl.textContent = '· 公开服务未启用平台 AI 额度，请先配置个人 API Key（仅存于浏览器并直连厂商）'
+      this._aiQuotaEl.classList.add('is-low')
+      if (this._aiBtnGenerate) this._aiBtnGenerate.disabled = true
+      return
+    }
+    if (this._aiBtnGenerate) this._aiBtnGenerate.disabled = this._aiBusy
     const q = getQuotaSnapshot()
     if (q.remaining > 0) {
       this._aiQuotaEl.textContent = t('quickLyric.ai.quota_remaining', { remaining: q.remaining, limit: q.limit })
@@ -405,6 +416,11 @@ export class QuickLyricPanel {
     const officialNonEmpty = (this._officialLyrics || []).filter((l) => l.replace(/\s/g, '').length > 0)
     if (officialNonEmpty.length === 0) {
       this._setStatus(t('quickLyric.ai.official_lyrics_required'), 'error')
+      return
+    }
+    if (IS_INTERNET_MODE && !(await hasUserApiKey().catch(() => false))) {
+      this._setStatus('公开服务未开启平台 AI 写词，请先点击「配置 API Key」填入个人密钥后重试', 'error')
+      await this._refreshAIQuota()
       return
     }
     const theme = this._aiThemeInput?.value?.trim()
@@ -852,38 +868,41 @@ export class QuickLyricPanel {
 
     let raw = this._textarea.value
 
-    // 日语：汉字 → 假名
-    if (this._isJapanese() && /[一-鿿]/.test(raw)) {
-      this._setStatus(t('quickLyric.converting_kanji'), 'info')
-      this._btnParse.disabled = true
-      try {
-        const { convertKanjiToKana } = await import('../util/kanjiToKana.js')
-        raw = await convertKanjiToKana(raw)
-      } catch (error) {
-        this._setStatus(t('quickLyric.convert_failed', { message: error?.message || t('quickLyric.unknown_error') }), 'error')
+    // 日语：仅含汉字时延迟加载 7.5MB 词典；纯假名直接走轻量同步转换，避免首解析卡顿
+    if (this._isJapanese()) {
+      if (/[一-鿿]/.test(raw)) {
+        this._setStatus(t('quickLyric.converting_kanji'), 'info')
+        this._btnParse.disabled = true
+        try {
+          const { convertKanjiToKana } = await import('../util/kanjiToKana.js')
+          raw = await convertKanjiToKana(raw)
+        } catch (error) {
+          this._setStatus(t('quickLyric.convert_failed', { message: error?.message || t('quickLyric.unknown_error') }), 'error')
+          this._btnParse.disabled = false
+          return
+        }
         this._btnParse.disabled = false
-        return
+        this._textarea.value = raw
+      } else {
+        const normalized = katakanaToHiragana(raw)
+        if (normalized !== raw) {
+          raw = normalized
+          this._textarea.value = raw
+        }
       }
-      this._btnParse.disabled = false
-      this._textarea.value = raw
     }
 
-    const splitMoraeIfNeeded = this._isJapanese()
-      ? (await import('../util/kanjiToKana.js')).splitMorae
-      : null
+    const isJapanese = this._isJapanese()
     const flatChars = []
     for (const line of raw.split('\n')) {
-      const lineRaw = line.replace(/\s/g, '')
-      let chars
-      if (splitMoraeIfNeeded) {
-        chars = splitMoraeIfNeeded(lineRaw)
-      } else {
-        // 书写分隔符（连字符、标点）不是演唱单位：按字符发到后端时，
-        // phonemizer 查表失败会走 wordFound=false 路径并 continue 掉
-        // partResult[note.position]，那个 note 在新 phrase 集合里整个丢失，
-        // SynthesisService.EnsureLyricEditPreservesStructure 报 missing notes>0。
-        chars = [...lineRaw].filter((ch) => !LYRIC_SEPARATOR_RE.test(ch))
-      }
+      // 书写分隔符（连字符、标点）不是演唱单位：按字符发到后端时，
+      // phonemizer 查表失败会走 wordFound=false 路径并 continue 掉
+      // partResult[note.position]，那个 note 在新 phrase 集合里整个丢失，
+      // SynthesisService.EnsureLyricEditPreservesStructure 报 missing notes>0。
+      const cleanedLine = [...line.replace(/\s/g, '')]
+        .filter((ch) => !LYRIC_SEPARATOR_RE.test(ch))
+        .join('')
+      const chars = isJapanese ? splitMorae(cleanedLine) : [...cleanedLine]
       flatChars.push(...chars)
     }
 

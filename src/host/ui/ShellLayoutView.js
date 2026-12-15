@@ -189,11 +189,13 @@ export class ShellLayoutView {
     const timelineViewMetrics = tracks.length > 0 ? timelineMetrics : { ...timelineMetrics, axis: null }
 
     this._renderProjectMeta(project, selectedTrack, editorTrack, renderBadgeTrack, viewState)
-    const vcState = viewState?.voiceConversion || { visible: false }
+    const vcState = IS_INTERNET_MODE
+      ? { visible: false }
+      : (viewState?.voiceConversion || { visible: false })
     this.voiceConversionSection.render(vcState)
     // 外层 <details> 与内部 section 的可见性同步，避免"标题在、内容空"的残影
     if (this.refs.inspectorSectionVc) {
-      this.refs.inspectorSectionVc.hidden = !vcState.visible
+      this.refs.inspectorSectionVc.hidden = IS_INTERNET_MODE || !vcState.visible
     }
     const toneSupported = this.trackTonePanelView.render({
       project,

@@ -3,6 +3,7 @@ import { assertValidPhonemeTimingEditRequest } from '../shared/phonemeTimingCont
 
 const STATUS_TIMEOUT_MS = 15_000
 const PAYLOAD_TIMEOUT_MS = 45_000
+const EDIT_TIMEOUT_MS = 75_000
 const HEARTBEAT_TIMEOUT_MS = 10_000
 
 let _audioCtx = null
@@ -42,23 +43,33 @@ export class RenderApiError extends Error {
   }
 }
 
-async function _fetchWithTimeout(url, options = {}, timeoutMs = 0) {
+async function _fetchWithTimeout(url, options = {}, timeoutMs = 0, consume = (response) => response) {
   const credentials = IS_INTERNET_MODE && RENDER_API_BASE_URL ? 'include' : 'same-origin'
   const fetchOptions = { credentials, ...options }
   if (!timeoutMs || typeof AbortController === 'undefined') {
-    return fetch(url, fetchOptions)
+    return consume(await fetch(url, fetchOptions))
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    return await fetch(url, { ...fetchOptions, signal: controller.signal })
+    const response = await fetch(url, { ...fetchOptions, signal: controller.signal })
+    return await consume(response)
   } finally {
     clearTimeout(timer)
   }
 }
 
+function _fetchJsonWithTimeout(url, options, fallbackPrefix, timeoutMs = PAYLOAD_TIMEOUT_MS) {
+  return _fetchWithTimeout(url, options, timeoutMs, (response) => _parseJsonResponse(response, fallbackPrefix))
+}
+
 async function _parseJsonResponse(response, fallbackPrefix) {
-  const data = await response.json().catch(() => null)
+  let data
+  try {
+    data = await response.json()
+  } catch {
+    if (response.ok) throw new RenderApiError('响应正文中断或 JSON 格式错误，请重试')
+  }
   if (!response.ok) {
     const retryAfterSeconds = _parseRetryAfterSeconds(response, data)
     const msg = data?.error || data?.message || `${fallbackPrefix}: HTTP ${response.status}`
@@ -81,19 +92,18 @@ const renderApi = {
       formData.append('noteParamsJson', JSON.stringify(options.noteParams))
     }
 
-    const response = await _fetchWithTimeout(buildRenderApiUrl('/api/synthesize'), {
+    return _fetchJsonWithTimeout(buildRenderApiUrl('/api/synthesize'), {
       method: 'POST',
       body: formData,
-    })
-    return _parseJsonResponse(response, 'submitJob failed')
+    }, '请求合成服务失败')
   },
   async getJobStatus(jobId) {
-    const response = await _fetchWithTimeout(
+    return _fetchJsonWithTimeout(
       buildRenderApiUrl(`/api/jobs/${jobId}`),
       { cache: 'no-store' },
+      '查询合成状态失败',
       STATUS_TIMEOUT_MS,
     )
-    return _parseJsonResponse(response, 'getJobStatus failed')
   },
   openJobEvents(jobId) {
     if (typeof EventSource === 'undefined' || !jobId) return null
@@ -127,37 +137,32 @@ const renderApi = {
     }, HEARTBEAT_TIMEOUT_MS)
   },
   async getPitch(jobId) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {}, PAYLOAD_TIMEOUT_MS)
-    return _parseJsonResponse(response, 'getPitch failed')
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {}, '请求合成服务失败')
   },
   async getPhonemeTimings(jobId) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {}, PAYLOAD_TIMEOUT_MS)
-    return _parseJsonResponse(response, 'getPhonemeTimings failed')
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {}, '请求合成服务失败')
   },
   async applyPhonemeTimingEdit(jobId, edit) {
     const request = assertValidPhonemeTimingEditRequest(edit)
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/phoneme-timings`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request),
-    })
-    return _parseJsonResponse(response, 'applyPhonemeTimingEdit failed')
+    }, '请求合成服务失败', EDIT_TIMEOUT_MS)
   },
   async applyPitchDeviation(jobId, deviation) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/pitch`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ deviation }),
-    })
-    return _parseJsonResponse(response, 'applyPitchDeviation failed')
+    }, '请求合成服务失败', EDIT_TIMEOUT_MS)
   },
   async applyNoteParams(jobId, notes) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/note-params`), {
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/note-params`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ notes }),
-    })
-    return _parseJsonResponse(response, 'applyNoteParams failed')
+    }, '请求合成服务失败', EDIT_TIMEOUT_MS)
   },
   async deleteJob(jobId) {
     const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}`), {
@@ -182,12 +187,11 @@ const renderApi = {
     return true
   },
   async editNotes(jobId, edits) {
-    const response = await _fetchWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/edit-notes`), {
+    return _fetchJsonWithTimeout(buildRenderApiUrl(`/api/jobs/${jobId}/edit-notes`), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ edits }),
-    })
-    return _parseJsonResponse(response, 'edit-notes failed')
+    }, '请求合成服务失败', EDIT_TIMEOUT_MS)
   },
 }
 

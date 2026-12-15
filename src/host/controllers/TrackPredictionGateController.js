@@ -82,6 +82,8 @@ export class TrackPredictionGateController {
     // 用户的 USTX 工程含 pitchCurve 时，选完语言/声库不该被强制重算（覆盖原 pitch 数据）
     const alreadyPredicted = isTrackPrepReady(preparedTrack) && hasPredictedPitch(preparedTrack.voiceSnapshot)
     const snapshot = this.importService.buildVoiceSnapshot(preparedTrack, this.store.getProject()?.tempoData)
+    // 本次将重新提交，不能把上次失败的任务当作可恢复任务加载。
+    snapshot.jobId = null
     this._activeTrackId = track.id
 
     if (alreadyPredicted) {

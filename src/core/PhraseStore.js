@@ -254,7 +254,7 @@ class PhraseStore {
     return true
   }
 
-  rebuildFromEdit(backendPhrases) {
+  rebuildFromEdit(backendPhrases, affectedIndices = []) {
     if (!Array.isArray(backendPhrases) || backendPhrases.length === 0) return false
     const sorted = backendPhrases.slice().sort((a, b) => a.index - b.index)
     const axis = createTimelineAxis({
@@ -322,7 +322,15 @@ class PhraseStore {
         })
       const text = this._buildTextFromNotes(notes)
       const baseInputHash = this._computeHashFromNotes(notes, text)
-      console.log(`[数据中心] 编辑重建 → phrase ${bp.index}: ${notes.length}个notes, text="${text}", hash=${baseInputHash}`)
+      const previous = this._phrases[bp.index]
+      const isAffected = Array.isArray(affectedIndices) && affectedIndices.includes(bp.index)
+      const preserveHash = previous?.baseInputHash === baseInputHash && !isAffected
+      let inputHash = preserveHash ? previous.inputHash : baseInputHash
+      if (isAffected && previous?.inputHash === inputHash) {
+        this._editHashSeq = (this._editHashSeq || 0) + 1
+        inputHash = `${baseInputHash}@e${this._editHashSeq}`
+      }
+      console.log(`[数据中心] 编辑重建 → phrase ${bp.index}: ${notes.length}个notes, text="${text}", hash=${inputHash}`)
       return {
         index: bp.index,
         startTime: startSec,
@@ -330,7 +338,7 @@ class PhraseStore {
         text,
         notes,
         baseInputHash,
-        inputHash: baseInputHash,
+        inputHash,
       }
     })
 
@@ -340,7 +348,7 @@ class PhraseStore {
     // 返回的是 _phrases，两套 note 对象引用不同，导致后续点击 isSelected() 永远 miss，
     // 表现为"点击音符无选中高亮"。所以这里 emit 的是权威副本 _phrases。
     this._phrases = createPhraseDocuments(rebuilt).map((phrase) => this._normalizePhraseHashes(phrase))
-    eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: this._phrases })
+    eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: this._phrases, affectedIndices })
     console.log(`[数据中心] 编辑重建完成 | ${rebuilt.length}句`)
     return true
   }
@@ -351,7 +359,8 @@ class PhraseStore {
     const first = notes[0].time
     const last = notes[notes.length - 1]
     const end = last.time + last.duration
-    return `${first.toFixed(3)}-${end.toFixed(3)}-${text}`
+    const sig = notes.map((note) => `${note.midi}:${note.time.toFixed(3)}:${note.duration.toFixed(3)}`).join(',')
+    return `${first.toFixed(3)}-${end.toFixed(3)}-${text}-${sig}`
   }
 
   _computeHash(phrase) {

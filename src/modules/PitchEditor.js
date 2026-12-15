@@ -1697,7 +1697,7 @@ class PitchEditor {
 
     if (changedKeys.size === 0) return null
 
-    eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases() })
+    eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases(), optimistic: true })
 
     const jobId = phraseStore.getJobId()
     if (!jobId) throw new Error('No active job')
@@ -1705,7 +1705,7 @@ class PitchEditor {
     const notePayload = this._buildNoteParamPayloadFromControls(this._noteControls, { targetNoteKeys: changedKeys })
     if (notePayload.length === 0) {
       rollback.forEach(({ note, snapshot }) => this._restoreNoteParamState(note, snapshot))
-      eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases() })
+      eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases(), optimistic: true })
       return null
     }
 
@@ -1721,7 +1721,7 @@ class PitchEditor {
       })
     } catch (error) {
       rollback.forEach(({ note, snapshot }) => this._restoreNoteParamState(note, snapshot))
-      eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases() })
+      eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases(), optimistic: true })
       throw error
     }
   }
@@ -2135,7 +2135,9 @@ class PitchEditor {
     this._prioritizeDirtyPhrase()
 
     const task = this._commitQueue.then(async () => {
+      if (phraseStore.getJobId() !== jobId) return
       const response = await renderApi.applyNoteParams(jobId, notePayload)
+      if (phraseStore.getJobId() !== jobId) return
       const nextPitchData = this._extractPitchDataFromResponse(response)
       const nextPhrases = Array.isArray(response?.phrases) ? response.phrases : []
       const serverAffected = Array.isArray(response?.affectedIndices)
@@ -2178,11 +2180,15 @@ class PitchEditor {
           selectedPointId,
           selectedSegmentId,
         }
+        if (affectedIndices.length) {
+          eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases(), affectedIndices })
+        }
         phraseStore.setPitchData(nextPitchData)
       }
 
       return response
     }).catch((error) => {
+      if (phraseStore.getJobId() !== jobId) return
       if (requestVersion === this._previewVersion) {
         phraseStore.restorePhraseHashes(phraseHashSnapshot)
         renderCache.restore(cacheSnapshot)
@@ -2239,7 +2245,9 @@ class PitchEditor {
     )
 
     const task = this._commitQueue.then(async () => {
+      if (phraseStore.getJobId() !== jobId) return
       const response = await renderApi.applyPitchDeviation(jobId, payload)
+      if (phraseStore.getJobId() !== jobId) return
       const nextPitchData = this._extractPitchDataFromResponse(response)
       const serverAffected = Array.isArray(response?.affectedIndices)
         ? response.affectedIndices.filter((index) => Number.isInteger(index) && index >= 0)
@@ -2286,12 +2294,16 @@ class PitchEditor {
           selectedPointId,
           selectedSegmentId,
         }
+        if (affectedIndices.length) {
+          eventBus.emit(EVENTS.PHRASES_EDITED, { phrases: phraseStore.getPhrases(), affectedIndices })
+        }
         phraseStore.setPitchData(nextPitchData)
       }
 
       console.log(`[音高编辑] ← 提交成功 ${reason} | 受影响短语=[${affectedIndices.join(',')}]`)
       return response
     }).catch((error) => {
+      if (phraseStore.getJobId() !== jobId) return
       console.error(`[音高编辑] 提交失败 ${reason}`, error)
       if (requestVersion === this._previewVersion) {
         phraseStore.restorePhraseHashes(phraseHashSnapshot)

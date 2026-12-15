@@ -38,6 +38,7 @@ class RenderJobManager {
     this._heartbeatInFlight = false
     this._heartbeatJobId = null
     this._eventSource = null
+    this._reconnectTimer = null
     this._pollingActive = false
   }
 
@@ -47,7 +48,28 @@ class RenderJobManager {
 
   async submitMidi(midiFile, singerId, language, options = {}) {
     phonemeTimingStore.clear()
-    const { jobId } = await renderApi.submitJob(midiFile, singerId, language, options)
+    const generation = ++this._generation
+    const previousJobId = phraseStore.getJobId()
+    const previousMidi = phraseStore.getMidiFile()
+    const isCurrent = () => generation === this._generation
+      && previousJobId === phraseStore.getJobId() && previousMidi === phraseStore.getMidiFile()
+    let result
+    try {
+      result = await renderApi.submitJob(midiFile, singerId, language, options)
+    } catch (error) {
+      if (!isCurrent()) return
+      throw error
+    }
+    const jobId = result?.jobId
+    if (!isCurrent()) {
+      if (jobId && jobId !== phraseStore.getJobId()) {
+        try { await renderApi.deleteJob(jobId) } catch (error) {
+          console.warn(`${M} 清理过期任务失败`, error)
+        }
+      }
+      return
+    }
+    if (!jobId) throw new Error('合成任务未返回任务编号')
     phraseStore.setJobId(jobId)
     this._jobStatus = null
     this._knownCompleted.clear()
@@ -60,6 +82,14 @@ class RenderJobManager {
     this._startHeartbeat(jobId)
     eventBus.emit(EVENTS.JOB_SUBMITTED, { jobId })
     console.log(`${M} 提交任务 | jobId=${jobId}`)
+  }
+
+  restoreExistingJob(jobId, phrases) {
+    if (!jobId || !phrases?.length) return
+    phraseStore.setJobId(jobId)
+    this._rebuilt = true
+    this._pitchLoaded = true
+    this._fetchPhonemeTimings()
   }
 
   prioritize(phraseIndex) {
@@ -114,6 +144,7 @@ class RenderJobManager {
     this._downloadQueue = []
     this._pitchLoaded = true
     console.log(`${M} 编辑后重启 | 世代=${oldGen}→${this._generation}, 已完成集合=${oldSize}→${validCompleted.size}, 新句数=${newPhraseCount}`)
+    this._fetchPhonemeTimings()
     this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
   }
@@ -144,6 +175,7 @@ class RenderJobManager {
     }
     this._downloadQueue = this._downloadQueue.filter((item) => !affected.has(item.phraseInfo.index))
     this._pitchLoaded = true
+    this._fetchPhonemeTimings()
     this._startHeartbeat(phraseStore.getJobId())
     this._startPolling()
   }
@@ -190,17 +222,20 @@ class RenderJobManager {
     if (this._pollingTimer) clearTimeout(this._pollingTimer)
     this._pollingTimer = null
     this._pollingActive = true
-    this._openEventSourceIfSupported()
+    if (IS_INTERNET_MODE) this._openEventSourceIfSupported()
     this._scheduleNextPoll(IS_INTERNET_MODE ? 250 : POLL_INTERVAL_LOCAL_MS)
   }
 
   _scheduleNextPoll(delayMs) {
     if (!this._pollingActive) return
-    if (this._pollingTimer) clearTimeout(this._pollingTimer)
     const isHidden = typeof document !== 'undefined' && document.hidden === true
     const effective = isHidden
       ? Math.min(MAX_POLL_INTERVAL_MS, Math.round(delayMs * HIDDEN_BACKOFF_MULTIPLIER))
       : Math.min(MAX_POLL_INTERVAL_MS, Math.max(250, Math.round(delayMs)))
+    const due = Date.now() + effective
+    if (this._pollingTimer && this._pollDue <= due) return
+    if (this._pollingTimer) clearTimeout(this._pollingTimer)
+    this._pollDue = due
     this._pollingTimer = setTimeout(() => {
       this._pollingTimer = null
       this._poll()
@@ -217,16 +252,15 @@ class RenderJobManager {
     return POLL_INTERVAL_RENDERING_MS
   }
 
-  _openEventSourceIfSupported() {
+  _openEventSourceIfSupported(attempt = 0) {
     this._closeEventSource()
-    if (!IS_INTERNET_MODE) return
     const jobId = phraseStore.getJobId()
     if (!jobId) return
     const es = renderApi.openJobEvents(jobId)
     if (!es) return
     this._eventSource = es
     const triggerPoll = () => {
-      if (this._pollingActive && !this._pollInFlight) {
+      if (this._eventSource === es && this._pollingActive && !this._pollInFlight) {
         this._scheduleNextPoll(120)
       }
     }
@@ -234,12 +268,20 @@ class RenderJobManager {
     es.addEventListener('completed', triggerPoll)
     es.addEventListener('failed', triggerPoll)
     es.onerror = () => {
-      // SSE 断开或不支持时静默降级为自适应轮询
+      if (this._eventSource !== es) return
       this._closeEventSource()
+      if (attempt >= 3 || !this._pollingActive) return
+      this._reconnectTimer = setTimeout(() => {
+        if (this._pollingActive && jobId === phraseStore.getJobId()) {
+          this._openEventSourceIfSupported(attempt + 1)
+        }
+      }, 1000 * (2 ** attempt))
     }
   }
 
   _closeEventSource() {
+    clearTimeout(this._reconnectTimer)
+    this._reconnectTimer = null
     if (this._eventSource) {
       try { this._eventSource.close() } catch { /* ignore */ }
       this._eventSource = null
@@ -281,6 +323,7 @@ class RenderJobManager {
     this._heartbeatInFlight = true
     try {
       const accepted = await renderApi.heartbeat(jobId)
+      if (jobId !== this._heartbeatJobId) return
       if (!accepted) {
         // 后端 404 —— job 已结束或被清理，无需继续心跳
         console.log(`${M} 心跳终止（后端 404）| jobId=${jobId}`)
@@ -335,6 +378,7 @@ class RenderJobManager {
         })
 
         if (status === 'completed') {
+          if (!this._rebuilt) this._fetchPitch(gen)
           this.stopPolling()
           console.log(`${M} 渲染全部完成 | 总句数=${total}`)
           return
@@ -360,6 +404,11 @@ class RenderJobManager {
 
       if (!this._rebuilt && phrases.length > 0) {
         const hasTimeInfo = phrases.every((p) => p.startMs != null && p.durationMs != null)
+        if (!hasTimeInfo && status === 'completed') {
+          this.stopPolling()
+          eventBus.emit(EVENTS.JOB_FAILED, { error: '合成完成但短语时间信息缺失，请重试' })
+          return
+        }
         if (hasTimeInfo) {
           renderCache.clear()
           phraseStore.rebuildFromBackend(phrases)
@@ -607,6 +656,9 @@ class RenderJobManager {
     try {
       const pitchData = await renderApi.getPitch(jobId)
       if (gen !== this._generation || jobId !== phraseStore.getJobId()) return
+      if (!Array.isArray(pitchData?.pitchCurve) || !pitchData.pitchCurve.length) {
+        throw new Error('音高曲线为空')
+      }
       this._pitchLoaded = true
       phraseStore.setPitchData(pitchData)
       this._drainPhraseDownloadQueue()
@@ -626,6 +678,10 @@ class RenderJobManager {
       }
       this._pitchLoaded = true
       this._drainPhraseDownloadQueue()
+      if (!phraseStore.getPitchData()?.pitchCurve?.length) {
+        this.stopPolling()
+        eventBus.emit(EVENTS.JOB_FAILED, { error: '音高数据获取失败，请重试' })
+      }
       console.warn(`${M} 音高数据获取失败（已达重试上限） | ${error?.message || error}`)
     }
   }
@@ -651,7 +707,10 @@ class RenderJobManager {
         }, delayMs)
         return
       }
-      phonemeTimingStore.clear()
+      const existing = phonemeTimingStore.getSnapshot?.()
+      if (!existing || existing.jobId !== jobId) {
+        phonemeTimingStore.clear()
+      }
       console.warn(`${M} 音素时机数据获取失败 | ${error?.message || error}`)
     }
   }

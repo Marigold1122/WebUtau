@@ -2,7 +2,7 @@ import { resolveAudibleTrackIds } from '../../monitor/TrackAudibilityResolver.js
 import { isAudioTrack } from '../../project/trackContentType.js'
 import { normalizeTrackReverbSend, normalizeTrackVolume, resolveTrackPlaybackGain } from '../../project/trackPlaybackState.js'
 import { isVoiceRuntimeSource } from '../../project/trackSourceAssignment.js'
-import { getHostPlaybackSourceId, getInstrumentSourceConfig, resolveInstrumentPlaybackParams } from '../instruments/sourceCatalog.js'
+import { getHostPlaybackSourceId, getInstrumentSourceConfig, noteNameToMidi, resolveInstrumentPlaybackParams } from '../instruments/sourceCatalog.js'
 import { startToneAudio } from '../instruments/toneRuntime.js'
 import { buildImpulseResponse } from '../reverb/ImpulseResponseBuilder.js'
 import { normalizeReverbConfig } from '../../project/reverbConfigState.js'
@@ -13,32 +13,9 @@ import { AI_CONTENT_LABEL, IS_INTERNET_MODE } from '../../../config/serviceEndpo
 import { t } from '../../../i18n/index.js'
 
 const REVERB_TAIL_EXTRA_SEC = 1.5
-const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
 const REVERB_WET_THRESHOLD = 0.0001
 
 // ── 通用工具 ────────────────────────────────────────
-
-function midiToNoteName(midi) {
-  const n = Math.max(0, Math.round(Number.isFinite(midi) ? midi : 60))
-  return `${NOTE_NAMES[n % 12]}${Math.floor(n / 12) - 1}`
-}
-
-function noteNameToMidi(name) {
-  const m = name.match(/^([A-G]#?)(-?\d+)$/)
-  if (!m) return 60
-  const idx = NOTE_NAMES.indexOf(m[1])
-  return idx >= 0 ? idx + (parseInt(m[2], 10) + 1) * 12 : 60
-}
-
-function findNearestSample(noteNames, targetMidi) {
-  let best = noteNames[0]
-  let bestDist = Infinity
-  for (const name of noteNames) {
-    const d = Math.abs(noteNameToMidi(name) - targetMidi)
-    if (d < bestDist) { bestDist = d; best = name }
-  }
-  return best
-}
 
 function serializeReverbConfig(config) {
   const c = normalizeReverbConfig(config)
@@ -49,6 +26,19 @@ function serializeReverbConfig(config) {
 
 const sampleBufferCache = new Map()
 
+export function buildSampleTasks(config) {
+  const layers = config.velocityLayers?.length ? config.velocityLayers : [config]
+  return layers.flatMap((layer, index) => {
+    // 离线导出固定使用首个轮奏变体，保证同一工程可重复导出。
+    const samples = Array.isArray(layer.samples) ? layer.samples[0] : layer.samples
+    const files = samples || Object.fromEntries((config.noteKeys || []).map((note) =>
+      [note, `LLVln_ArcoVib_${note}${layer.suffix}.mp3`]))
+    return Object.entries(files).map(([noteKey, file]) => ({
+      key: `${index}:${noteKey}`, noteKey, url: `${config.baseUrl}${file}`,
+    }))
+  })
+}
+
 async function loadSampleBuffers(sourceId) {
   if (sampleBufferCache.has(sourceId)) return sampleBufferCache.get(sourceId)
   const config = getInstrumentSourceConfig(sourceId)
@@ -56,20 +46,7 @@ async function loadSampleBuffers(sourceId) {
 
   const ctx = await startToneAudio()
   const sampleMap = new Map()
-  const tasks = []
-
-  if (Array.isArray(config.velocityLayers) && config.velocityLayers.length > 0) {
-    for (const layer of config.velocityLayers) {
-      for (const noteKey of config.noteKeys) {
-        tasks.push({ key: `${noteKey}:${layer.suffix}`, url: `${config.baseUrl}LLVln_ArcoVib_${noteKey}${layer.suffix}.mp3`, noteKey })
-      }
-    }
-  } else if (config.samples) {
-    for (const [noteKey, fileName] of Object.entries(config.samples)) {
-      tasks.push({ key: noteKey, url: `${config.baseUrl}${fileName}`, noteKey })
-    }
-  }
-
+  const tasks = buildSampleTasks(config)
   await Promise.all(tasks.map(async ({ key, url, noteKey }) => {
     try {
       const resp = await fetch(url)
@@ -79,6 +56,7 @@ async function loadSampleBuffers(sourceId) {
     } catch (_e) {}
   }))
 
+  if (!sampleMap.size) throw new Error(`乐器 ${sourceId} 的采样加载失败，已停止导出`)
   const result = { config, sampleMap }
   sampleBufferCache.set(sourceId, result)
   return result
@@ -87,22 +65,18 @@ async function loadSampleBuffers(sourceId) {
 // ── 采样查找 ────────────────────────────────────────
 
 function findBestSample(sampleMap, sourceConfig, targetMidi, velocity) {
-  if (Array.isArray(sourceConfig.velocityLayers) && sourceConfig.velocityLayers.length > 0) {
-    const pb = resolveInstrumentPlaybackParams(null, { velocity })
-    const layer = sourceConfig.velocityLayers.find((l) => pb.layerVelocity <= l.maxVelocity)
-      || sourceConfig.velocityLayers[sourceConfig.velocityLayers.length - 1]
-    const nearest = findNearestSample(sourceConfig.noteKeys, targetMidi)
-    const entry = sampleMap.get(`${nearest}:${layer.suffix}`)
-    if (entry) return entry
-    for (const l of sourceConfig.velocityLayers) {
-      const fb = sampleMap.get(`${nearest}:${l.suffix}`)
-      if (fb) return fb
+  const layers = sourceConfig.velocityLayers || []
+  const layer = Math.max(0, layers.findIndex((item) => velocity <= item.maxVelocity))
+  let best = null
+  let bestDistance = Infinity
+  for (const [key, sample] of sampleMap) {
+    const distance = Math.abs(sample.midi - targetMidi) + (key.startsWith(`${layer}:`) ? 0 : 128)
+    if (distance < bestDistance || (distance === bestDistance && (!best || sample.midi < best.midi))) {
+      best = sample
+      bestDistance = distance
     }
-    return null
   }
-  const keys = [...sampleMap.keys()]
-  if (keys.length === 0) return null
-  return sampleMap.get(findNearestSample(keys, targetMidi)) || null
+  return best
 }
 
 // ── 音源收集（复用原逻辑）────────────────────────────
@@ -140,9 +114,15 @@ function collectVocalEntries(tracks, audibleTrackIds, excludedTrackIds = new Set
     if (!isVoiceRuntimeSource(track?.playbackState?.assignedSourceId)) return
     const dirtyPhraseIndices = new Set(track?.pendingVoiceEditState?.dirtyPhraseIndices || [])
     const manifest = track?.vocalManifest
-    ;(Array.isArray(manifest?.phraseStates) ? manifest.phraseStates : []).forEach((ps) => {
+    const states = manifest?.phraseStates || []
+    if (!states.length && (track.phraseCount || track.previewNotes?.length)) {
+      throw new Error(`人声轨道 ${track.name || track.id} 尚未合成，无法导出`)
+    }
+    states.forEach((ps) => {
       if (dirtyPhraseIndices.has(ps?.phraseIndex)) return
-      if (!Number.isFinite(ps?.startMs) || !Number.isFinite(ps?.durationMs)) return
+      if (!Number.isFinite(ps?.startMs) || !Number.isFinite(ps?.durationMs)) {
+        throw new Error(`人声轨道 ${track.name || track.id} 第 ${ps?.phraseIndex + 1} 句缺少时间信息，无法导出`)
+      }
       entries.push({
         trackId: track.id,
         key: [track.id, manifest?.revision || 0, ps.phraseIndex, ps.inputHash || 'no-hash'].join(':'),
@@ -275,10 +255,9 @@ function renderNoteChunk(notes, sampleCaches, sampleRate, numCh, maxSamples, off
   for (const note of notes) {
     const cache = sampleCaches.get(note.sourceId)
     if (!cache) continue
-    const sample = findBestSample(cache.sampleMap, cache.config, note.midi, note.velocity)
-    if (!sample) continue
-
     const pb = resolveInstrumentPlaybackParams(note.sourceId, { velocity: note.velocity, durationSec: note.durationSec })
+    const sample = findBestSample(cache.sampleMap, cache.config, note.midi, pb.layerVelocity)
+    if (!sample) continue
     const source = ctx.createBufferSource()
     source.buffer = sample.buffer
     source.playbackRate.value = 2 ** ((note.midi - sample.midi) / 12)
@@ -448,6 +427,25 @@ function findTrimLength(channels, numChannels, totalSamples, minSamples, sampleR
 
 // ── 导出器 ──────────────────────────────────────────
 
+async function downloadMissingVocals(entries, registry) {
+  let next = 0
+  async function worker() {
+    while (next < entries.length) {
+      const entry = entries[next++]
+      try {
+        if (!entry.jobId) throw new Error('缺少合成任务')
+        const asset = await registry.ensurePhraseAsset(entry)
+        if (!asset?.buffer) throw new Error('音频内容为空')
+      } catch (error) {
+        next = entries.length
+        throw new Error(`人声轨道 ${entry.trackId} 第 ${entry.phraseIndex + 1} 句下载失败，已停止导出。
+${error.message}`)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, entries.length) }, worker))
+}
+
 export class OfflineAudioExporter {
   constructor({ projectStore, sessionStore, audioGraph, vocalAssetRegistry, importedAudioAssetRegistry, convertedVocalAssetRegistry, logger = null }) {
     this.projectStore = projectStore
@@ -514,10 +512,10 @@ export class OfflineAudioExporter {
 
     // ── 3. 预加载人声片段 ──
 
-    const missingVocals = vocalEntries.filter((e) => !this.vocalAssetRegistry.getAsset(e)?.buffer && e.jobId)
+    const missingVocals = vocalEntries.filter((e) => !this.vocalAssetRegistry.getAsset(e)?.buffer)
     if (missingVocals.length > 0) {
       onProgress?.({ phase: 'load', message: t('modal.export.progress_download_vocals', { count: missingVocals.length }), percent: 8 })
-      await Promise.allSettled(missingVocals.map((e) => this.vocalAssetRegistry.ensurePhraseAsset(e)))
+      await downloadMissingVocals(missingVocals, this.vocalAssetRegistry)
     }
 
     // ── 4. 按轨道渲染乐器（原生 playbackRate 保证音质）──
@@ -555,13 +553,12 @@ export class OfflineAudioExporter {
     onProgress?.({ phase: 'mix', message: t('modal.export.progress_mix_vocals'), percent: 38 })
     for (const entry of vocalEntries) {
       const asset = this.vocalAssetRegistry.getAsset(entry)
-      if (asset?.buffer) {
-        const buf = await resampleBuffer(asset.buffer, sampleRate, numCh)
-        const dryGain = resolveTrackPlaybackGain(entry.volume)
-        const sendGain = normalizeTrackReverbSend(entry.reverbSend)
-        const revCh = getReverbSendChannels(entry.reverbConfig, sendGain)
-        mixAudioBuffer(dryMix, revCh, buf, Math.round(entry.startSec * sampleRate), dryGain, sendGain, numCh, totalSamples)
-      }
+      if (!asset?.buffer) throw new Error(`人声轨道 ${entry.trackId} 第 ${entry.phraseIndex + 1} 句音频缺失，已停止导出`)
+      const buf = await resampleBuffer(asset.buffer, sampleRate, numCh)
+      const dryGain = resolveTrackPlaybackGain(entry.volume)
+      const sendGain = normalizeTrackReverbSend(entry.reverbSend)
+      const revCh = getReverbSendChannels(entry.reverbConfig, sendGain)
+      mixAudioBuffer(dryMix, revCh, buf, Math.round(entry.startSec * sampleRate), dryGain, sendGain, numCh, totalSamples)
     }
 
     // ── 6. 混合已转换人声 ──

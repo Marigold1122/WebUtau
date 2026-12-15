@@ -8,6 +8,7 @@ import { ProjectAutoSave } from '../project/projectAutoSave.js'
 import { createHostReverbController } from './createHostReverbController.js'
 import { createRuntimeTransportSync } from './createRuntimeTransportSync.js'
 import { createTrackSourceAssignmentHandler } from './createTrackSourceAssignmentHandler.js'
+import { createVoicebankChangeHandler } from './createVoicebankChangeHandler.js'
 import { createTransportSeekHandler } from './createTransportSeekHandler.js'
 import { createTransportStepHandler } from './createTransportStepHandler.js'
 import { createVoiceConversionViewHandlers } from './createVoiceConversionViewHandlers.js'
@@ -347,6 +348,16 @@ export function createHostApp() {
     store,
     assetRegistry: vocalAssetRegistry,
     logger,
+    onPhraseFailed: ({ trackId, phraseIndex, jobId, error }) => {
+      const waiting = playbackMode.getSnapshot()
+      if (!playbackMode.isBuffering() || waiting.editorTrackId !== trackId
+        || waiting.bufferingJobId !== jobId || waiting.bufferingPhraseIndex !== phraseIndex) return
+      pauseProjectPlaybackWithModeSync()
+      logger.info('短语重试耗尽，已停止等待', { trackId, phraseIndex, error: error?.message })
+      const message = `第 ${phraseIndex + 1} 句音频下载失败，请重新播放。`
+      view.setStatus(message)
+      view.showPlaybackToast(message)
+    },
     onPhraseAvailable: ({ phraseIndex, jobId } = {}) => {
       const resumeDecision = playbackMode.handlePhraseReady(phraseIndex, jobId)
       if (resumeDecision.action === 'resume') {
@@ -445,7 +456,10 @@ export function createHostApp() {
     logger,
   })
   const invalidateVoiceConversion = (trackId, reason) => voiceConversionController?.invalidateConversion(trackId, reason)
-  const handleTransportSeek = createTransportSeekHandler({ store, getBridge: () => bridge, logger, taskCoordinator, transportCoordinator })
+  const handleTransportSeek = createTransportSeekHandler({
+    store, getBridge: () => bridge, logger, taskCoordinator, transportCoordinator,
+    playbackMode, vocalManifestController, onResumeBufferedPlayback: startProjectPlaybackWithModeSync,
+  })
   const handleTransportStep = createTransportStepHandler({ store, transportCoordinator, view, logger })
   const prepWaiters = createWaiterRegistry()
   const trackMonitorController = new TrackMonitorController({
@@ -507,6 +521,7 @@ export function createHostApp() {
     vocalManifestController,
     getActiveGateTrackId: () => predictionGateController.getActiveTrackId(),
     onResumeBufferedPlayback: () => startProjectPlaybackWithModeSync(),
+    onRuntimeSeek: (time) => handleTransportSeek(null, time),
     onPlaybackShortcut: handlePlay,
     onHostShortcut: ({ intent }) => shortcutRouter.handleIntent(intent),
     onVoiceConversionInvalidated: invalidateVoiceConversion,
@@ -1104,7 +1119,7 @@ export function createHostApp() {
     const track = trackId ? store.getTrack(trackId) : store.getEditorTrack()
     if (!track) return false
     const snapshot = await bridge.requestSnapshot()
-    if (!snapshot) return false
+    if (!snapshot || snapshot.trackId !== track.id || !taskCoordinator.isRuntimeAttachedTo(track.id)) return false
     store.replaceVoiceSnapshot(track.id, snapshot)
     logger.info('Voice editor snapshot persisted', {
       trackId: track.id,
@@ -1163,14 +1178,14 @@ export function createHostApp() {
     return true
   }
 
-  function applyRuntimeNoteEditSnapshot(trackId, snapshot, affectedIndices = []) {
-    if (!trackId || !snapshot) return false
+  function applyRuntimeNoteEditSnapshot(trackId, snapshot) {
+    if (!trackId || snapshot?.trackId !== trackId) return false
+    if (snapshot.jobId && store.getTrack(trackId)?.jobRef?.jobId !== snapshot.jobId) return false
     store.replaceVoiceSnapshot(trackId, snapshot)
     store.updateTrack(trackId, {
       pendingVoiceEditState: null,
     })
-    vocalManifestController.applyNoteEditSnapshot(trackId, snapshot, affectedIndices)
-    invalidateVoiceConversion(trackId, t('hostStatus.voice_notes_changed'))
+    // 编辑通知已同步短语，等待音高期间渲染可能已经结束，避免再次激活任务。
     render('voice-note-edits-applied')
     return true
   }
@@ -1853,10 +1868,7 @@ export function createHostApp() {
         await loadTrackIntoVoiceEditor(refreshedTrack.id, { editorMode: nextMode })
         view.updateTrackSynthesisOverlay('正在重新合成受影响的语句...', 0.42)
         const result = await bridge.applyNoteEdits(refreshedTrack.pendingVoiceEditState.edits)
-        const affectedIndices = Array.isArray(result?.affectedIndices) ? result.affectedIndices : []
-        if (result?.snapshot) {
-          applyRuntimeNoteEditSnapshot(refreshedTrack.id, result.snapshot, affectedIndices)
-        }
+        if (result?.snapshot) applyRuntimeNoteEditSnapshot(refreshedTrack.id, result.snapshot)
         view.updateTrackSynthesisOverlay('音高已更新，正在切换编辑视图...', 0.96)
         await bridge.setEditorMode(nextMode)
         view.setStatus(nextMode === 'pitch'
@@ -2329,32 +2341,13 @@ export function createHostApp() {
     // Master fader：与 trackVolume 同款 commit:false（实时）/ commit:true（落定 + 存盘）
     onMasterVolumeChanged: (volume, options) => projectMixController.setMasterVolume(volume, options),
     onTrackGuitarToneChanged: (trackId, patch, options) => trackMonitorController.setTrackGuitarTone(trackId, patch, options),
-    onVoicebankChanged: async (singerId) => {
-      const selectedTrack = store.getSelectedTrack()
-      if (!selectedTrack || isAudioTrack(selectedTrack) || !singerId) return
-      const singerChanged = selectedTrack.singerId !== singerId
-      if (!singerChanged) return
-      store.updateTrack(selectedTrack.id, { singerId })
-      render('voicebank-changed')
-      if (
-        store.getEditorTrack()?.id === selectedTrack.id
-        && isVoiceRuntimeSource(selectedTrack.playbackState?.assignedSourceId)
-        && isTrackPrepReady(selectedTrack)
-        && selectedTrack.languageCode
-      ) {
-        taskCoordinator.resetTrackTask(selectedTrack.id)
-        store.updateTrackPrepState(selectedTrack.id, { status: 'queued', progress: 8, error: null })
-        store.updateTrackRenderState(selectedTrack.id, { status: 'queued', completed: 0, total: 0, error: null })
-        vocalManifestController.resetTrackFromSnapshot(selectedTrack.id)
-        invalidateVoiceConversion(selectedTrack.id, '声库已切换，需要重新转换')
-        view.setStatus(t('hostStatus.rerendering_voicebank', { name: selectedTrack.name }))
-        try {
-          await bridge.startSynthesis({ languageCode: selectedTrack.languageCode, singerId })
-        } catch (error) {
-          view.setStatus(t('hostStatus.rerender_failed', { message: error?.message || t('hostStatus.unknown_error') }))
-        }
-      }
-    },
+    onVoicebankChanged: createVoicebankChangeHandler({
+      store, view, bridge, taskCoordinator, prepWaiters, vocalManifestController, importService,
+      ensureRuntimeAvailableForTrack, invalidateVoiceConversion, render,
+      stopPlayback: () => {
+        if (transportCoordinator.isTransportActive() || playbackMode.isBuffering()) pauseProjectPlaybackWithModeSync()
+      },
+    }),
     onPlayheadFollowModeSelected: handlePlayheadFollowModeSelected,
     onTrackReverbSendChanged: (trackId, sendAmount, options) => trackMonitorController.setTrackReverbSend(trackId, sendAmount, options),
     // 单轨 insert 链 patch（EQ band 调参 / Comp 调参 / 开关单槽）—— UI 拖旋钮调
@@ -2401,10 +2394,7 @@ export function createHostApp() {
           async onSave(edits) {
             if (!edits?.length) return
             const result = await bridge.applyNoteEdits(edits)
-            const affectedIndices = Array.isArray(result?.affectedIndices) ? result.affectedIndices : []
-            if (result?.snapshot) {
-              applyRuntimeNoteEditSnapshot(editorTrack.id, result.snapshot, affectedIndices)
-            }
+            if (result?.snapshot) applyRuntimeNoteEditSnapshot(editorTrack.id, result.snapshot)
             view.setStatus(t('hostStatus.lyric_updated', { name: editorTrack.name }))
           },
         })

@@ -150,7 +150,6 @@ export function createVoiceRuntimeApp(callbacks = {}) {
     languageCode: DEFAULT_LANGUAGE_CODE,
     tempoData: null,
   }
-  let suppressDirtyNotifications = 0
   const playbackMirror = new EmbeddedPlaybackMirror()
   const bindRuntimeEvents = createRuntimeEventBindings({
     callbacks,
@@ -200,10 +199,9 @@ export function createVoiceRuntimeApp(callbacks = {}) {
     callbacks.onPlaybackState?.(buildPlaybackPayload(currentTime))
   }
 
-  function notifyDirty() {
-    if (suppressDirtyNotifications > 0) return
+  function notifyDirty({ affectedIndices } = {}) {
     if (typeof callbacks.onEditorDirty !== 'function' || state.trackId == null) return
-    callbacks.onEditorDirty(buildRuntimeSnapshot(state, phraseStore))
+    callbacks.onEditorDirty({ ...buildRuntimeSnapshot(state, phraseStore), affectedIndices })
   }
 
   async function loadTrack(snapshot) {
@@ -217,6 +215,7 @@ export function createVoiceRuntimeApp(callbacks = {}) {
     state.tempoData = cloneSnapshot(snapshot.tempoData)
     phraseRenderStateStore.hydrateFromManifest(snapshot.renderManifest)
     loadSnapshotIntoRuntime(snapshot)
+    if (snapshot.jobId) renderJobManager.restoreExistingJob(snapshot.jobId, snapshot.phrases)
     console.log('[RuntimeSession] Runtime loadTrack', {
       trackId: state.trackId,
       snapshotJobId: snapshot.jobId || null,
@@ -241,6 +240,7 @@ export function createVoiceRuntimeApp(callbacks = {}) {
     state.languageCode = languageCode
     setStatus(t('voiceRuntime.submitted', { name: state.trackName }))
     const singerId = options.singerId || await resolveSingerId()
+    if (phraseStore.getMidiFile() !== encodedMidi) return
     await renderJobManager.submitMidi(encodedMidi, singerId, languageCode, { noteParams })
   }
 
@@ -252,17 +252,12 @@ export function createVoiceRuntimeApp(callbacks = {}) {
       }
     }
     setStatus(t('voiceRuntime.submitting_edits', { name: state.trackName }))
-    suppressDirtyNotifications += 1
-    try {
-      lyricEditor.resetHistory?.()
-      pitchEditor.resetHistory?.()
-      const result = await noteEditManager.applyEdits(edits)
-      return {
-        ...result,
-        snapshot: buildRuntimeSnapshot(state, phraseStore),
-      }
-    } finally {
-      suppressDirtyNotifications = Math.max(0, suppressDirtyNotifications - 1)
+    lyricEditor.resetHistory?.()
+    pitchEditor.resetHistory?.()
+    const result = await noteEditManager.applyEdits(edits)
+    return {
+      ...result,
+      snapshot: buildRuntimeSnapshot(state, phraseStore),
     }
   }
 

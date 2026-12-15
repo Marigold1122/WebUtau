@@ -17,8 +17,8 @@ function getTrackName(store, trackId) {
 function matchesTrackJob(store, trackId, jobId) {
   const track = store.getTrack(trackId)
   if (!track) return false
-  if (!jobId) return true
-  return track.jobRef?.jobId === jobId || track.vocalManifest?.jobId === jobId
+  if (track.jobRef?.taskId) return Boolean(jobId) && track.jobRef.jobId === jobId
+  return !jobId || track.vocalManifest?.jobId === jobId
 }
 
 function updatePredictionProgress(store, view, trackId, payload) {
@@ -49,6 +49,7 @@ export function createHostBridgeHandlers({
   vocalManifestController,
   getActiveGateTrackId,
   onResumeBufferedPlayback,
+  onRuntimeSeek,
   onPlaybackShortcut,
   onHostShortcut,
   onVoiceConversionInvalidated,
@@ -67,7 +68,7 @@ export function createHostBridgeHandlers({
       if (!trackId || !Number.isFinite(currentTime)) return
       const editorTrack = store.getEditorTrack()
       if (!editorTrack || editorTrack.id !== trackId) return
-      Promise.resolve(transportCoordinator?.seekToTime?.(currentTime)).catch((error) => {
+      Promise.resolve(onRuntimeSeek ? onRuntimeSeek(currentTime) : transportCoordinator?.seekToTime?.(currentTime)).catch((error) => {
         console.error('Host runtime seek sync failed:', error)
       })
     },
@@ -79,9 +80,15 @@ export function createHostBridgeHandlers({
     },
     onEditorDirty(snapshot) {
       if (!snapshot?.trackId) return
+      if (!taskCoordinator.markTrackEdited(snapshot.trackId, snapshot.jobId, {
+        affectedIndices: snapshot.affectedIndices,
+      })) return
       store.replaceVoiceSnapshot(snapshot.trackId, snapshot)
-      taskCoordinator.markTrackEdited(snapshot.trackId)
-      vocalManifestController?.resetTrackFromSnapshot(snapshot.trackId, snapshot)
+      if (snapshot.jobId) {
+        vocalManifestController?.applyNoteEditSnapshot(snapshot.trackId, snapshot, snapshot.affectedIndices)
+      } else {
+        vocalManifestController?.resetTrackFromSnapshot(snapshot.trackId, snapshot)
+      }
       invalidateVoiceConversion(onVoiceConversionInvalidated, snapshot.trackId, '轨道内容已变更，需要重新转换')
       render('bridge-editor-dirty')
     },
@@ -93,11 +100,14 @@ export function createHostBridgeHandlers({
       render('bridge-job-submitted')
     },
     onPredictionReady(snapshot) {
-      if (!snapshot?.trackId) return
+      if (!snapshot?.trackId || !snapshot.jobId || !hasPredictedPitch(snapshot)) return
       if (!taskCoordinator.markPredictionReady(snapshot.trackId, snapshot)) return
       store.replaceVoiceSnapshot(snapshot.trackId, snapshot)
       vocalManifestController?.markPredictionReady(snapshot.trackId, snapshot)
-      if (!hasPredictedPitch(snapshot)) return
+      if (store.getTrack(snapshot.trackId)?.renderState?.status === 'completed') {
+        taskCoordinator.markRenderCompleted(snapshot.trackId, snapshot)
+        vocalManifestController?.markRenderComplete(snapshot.trackId, snapshot)
+      }
       store.updateTrackPrepState(snapshot.trackId, { status: 'ready', progress: 100, error: null })
       render('bridge-prediction-ready')
       eventBus.emit(EVENTS.PREDICTION_READY, { trackId: snapshot.trackId })
@@ -145,9 +155,14 @@ export function createHostBridgeHandlers({
       view.setStatus(buildRenderProgressText(track?.name, payload))
     },
     onRenderComplete(snapshot) {
-      if (!snapshot?.trackId || !taskCoordinator.markRenderCompleted(snapshot.trackId, snapshot)) return
+      if (!snapshot?.trackId || !snapshot.jobId || !taskCoordinator.matchesActiveTask(snapshot.trackId, snapshot.jobId)) return
       const trackBefore = store.getTrack(snapshot.trackId)
-      const wasGateWaiting = getActiveGateTrackId() === snapshot.trackId && !isTrackPrepReady(trackBefore)
+      const waitingForPitch = !isTrackPrepReady(trackBefore)
+      const wasGateWaiting = getActiveGateTrackId() === snapshot.trackId && waitingForPitch
+      // WAV 可能先于音高返回，保留任务绑定直到音高成功或重试耗尽。
+      if (!waitingForPitch || hasPredictedPitch(snapshot)) {
+        taskCoordinator.markRenderCompleted(snapshot.trackId, snapshot)
+      }
       store.replaceVoiceSnapshot(snapshot.trackId, snapshot)
       vocalManifestController?.markRenderComplete(snapshot.trackId, snapshot)
       store.updateTrackRenderState(snapshot.trackId, {
@@ -158,18 +173,12 @@ export function createHostBridgeHandlers({
       })
       if (hasPredictedPitch(snapshot)) {
         store.updateTrackPrepState(snapshot.trackId, { status: 'ready', progress: 100, error: null })
-      } else if (wasGateWaiting) {
-        store.updateTrackPrepState(snapshot.trackId, { status: 'failed', error: '音高数据获取超时，请重试' })
       }
       render('bridge-render-complete')
       view.setStatus(t('hostStatus.render_done_for', { name: getTrackName(store, snapshot.trackId) }))
-      if (wasGateWaiting) {
-        if (hasPredictedPitch(snapshot)) {
-          view.updateTrackSynthesisOverlay(buildPredictionOverlayText(100), 1)
-          prepWaiters.resolve(snapshot.trackId, { ok: true, snapshot })
-        } else {
-          prepWaiters.resolve(snapshot.trackId, { ok: false, error: '音高数据获取超时，请重试' })
-        }
+      if (wasGateWaiting && hasPredictedPitch(snapshot)) {
+        view.updateTrackSynthesisOverlay(buildPredictionOverlayText(100), 1)
+        prepWaiters.resolve(snapshot.trackId, { ok: true, snapshot })
       }
     },
     onRenderFailed(payload) {
@@ -180,7 +189,7 @@ export function createHostBridgeHandlers({
         status: 'failed',
         error: payload.error || '未知错误',
       })
-      if (getActiveGateTrackId() === payload.trackId && !isTrackPrepReady(track)) {
+      if (!isTrackPrepReady(track)) {
         store.updateTrackPrepState(payload.trackId, {
           status: 'failed',
           error: payload.error || '未知错误',

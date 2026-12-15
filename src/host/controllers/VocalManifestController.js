@@ -50,10 +50,18 @@ function manifestsEquivalent(left, right) {
   return true
 }
 
-function buildPendingPhraseSyncKey({ trackId, jobId, phraseIndex, inputHash = null }) {
+function isCurrentPhrase(manifest, ref) {
+  const current = getManifestPhraseState(manifest, ref.phraseIndex)
+  const hash = current?.inputHash || null
+  return manifest?.jobId === ref.jobId && manifest.revision === ref.revision
+    && (hash === ref.expectedHash || hash === ref.inputHash)
+}
+
+function buildPendingPhraseSyncKey({ trackId, jobId, revision, phraseIndex, inputHash = null }) {
   return [
     trackId || 'track',
     jobId || 'job',
+    revision,
     Number.isInteger(phraseIndex) ? phraseIndex : -1,
     inputHash || 'no-hash',
   ].join(':')
@@ -63,11 +71,12 @@ const MAX_CONCURRENT_PHRASE_SYNCS = 4
 const MAX_PHRASE_SYNC_RETRIES = 3
 
 export class VocalManifestController {
-  constructor({ store, assetRegistry, logger = null, onPhraseAvailable = null } = {}) {
+  constructor({ store, assetRegistry, logger = null, onPhraseAvailable = null, onPhraseFailed = null } = {}) {
     this.store = store
     this.assetRegistry = assetRegistry
     this.logger = logger
     this.onPhraseAvailable = onPhraseAvailable
+    this.onPhraseFailed = onPhraseFailed
     this.pendingPhraseSyncs = new Set()
     this.syncQueue = []
     this.activeSyncCount = 0
@@ -131,22 +140,13 @@ export class VocalManifestController {
       status: affectedSet.size > 0 ? 'rendering' : manifest.status,
       hasPredictedPitch: Boolean(snapshot?.pitchData) || Boolean(manifest.hasPredictedPitch),
       error: null,
-      phraseStates: (manifest.phraseStates || []).map((phraseState) => {
-        const phrase = (phrases || []).find((item, index) => {
-          const phraseIndex = Number.isInteger(item?.index) ? item.index : index
-          return phraseIndex === phraseState.phraseIndex
-        })
+      phraseStates: manifest.phraseStates.map((phraseState, index) => {
+        if (!affectedSet.has(phraseState.phraseIndex) && phraseState.status !== 'pending') return phraseState
+        const phrase = phrases[index]
         const startMs = Number.isFinite(phrase?.startTime) ? phrase.startTime * 1000 : phraseState.startMs
         const durationMs = Number.isFinite(phrase?.startTime) && Number.isFinite(phrase?.endTime)
           ? Math.max(50, (phrase.endTime - phrase.startTime) * 1000)
           : phraseState.durationMs
-        if (!affectedSet.has(phraseState.phraseIndex)) {
-          return {
-            ...phraseState,
-            startMs,
-            durationMs,
-          }
-        }
         return {
           ...phraseState,
           startMs,
@@ -155,6 +155,7 @@ export class VocalManifestController {
         }
       }),
     }
+    manifest = createVocalRenderManifest(manifest)
     this.store.replaceTrackVocalManifest(trackId, manifest)
     this._logManifest('HostVocalManifest note edit applied', trackId, manifest)
     return manifest
@@ -192,6 +193,7 @@ export class VocalManifestController {
       revision: manifest.revision || 0,
       jobId: manifest.jobId,
       phraseIndex: payload.phraseIndex,
+      expectedHash: existingPhrase?.inputHash || null,
       inputHash: payload.inputHash || existingPhrase?.inputHash || null,
       startMs: payload.startMs ?? existingPhrase?.startMs,
       durationMs: payload.durationMs ?? existingPhrase?.durationMs,
@@ -203,7 +205,7 @@ export class VocalManifestController {
 
     const asset = await this.assetRegistry.ensurePhraseAsset(phraseRef)
     const freshTrack = this.store.getTrack(track.id)
-    if (!freshTrack?.vocalManifest || freshTrack.vocalManifest.jobId !== phraseRef.jobId) return false
+    if (!isCurrentPhrase(freshTrack?.vocalManifest, phraseRef)) return false
     if (isPhraseStateAvailableForPayload(getManifestPhraseState(freshTrack.vocalManifest, phraseRef.phraseIndex), phraseRef)) {
       this.onPhraseAvailable?.({ trackId: track.id, jobId: phraseRef.jobId, phraseIndex: phraseRef.phraseIndex })
       return false
@@ -301,18 +303,14 @@ export class VocalManifestController {
       revision: track.vocalManifest?.revision || 0,
       jobId,
       phraseIndex: phraseState.phraseIndex,
+      expectedHash: existing?.inputHash || null,
       inputHash: phraseState.inputHash || existing?.inputHash || null,
       startMs: phraseState.startMs ?? existing?.startMs,
       durationMs: phraseState.durationMs ?? existing?.durationMs,
     }
-    if (existing?.status === 'available' && this.assetRegistry.hasAsset?.(phraseRef) !== false) return
+    if (isPhraseStateAvailableForPayload(existing, phraseRef) && this.assetRegistry.hasAsset?.(phraseRef) !== false) return
 
-    const syncKey = buildPendingPhraseSyncKey({
-      trackId,
-      jobId,
-      phraseIndex: phraseRef.phraseIndex,
-      inputHash: phraseRef.inputHash,
-    })
+    const syncKey = buildPendingPhraseSyncKey(phraseRef)
 
     const queuedIdx = this.syncQueue.findIndex((item) => item.syncKey === syncKey)
     if (queuedIdx >= 0) {
@@ -336,17 +334,11 @@ export class VocalManifestController {
       const task = this.syncQueue.shift()
       if (!task) break
       if (this.pendingPhraseSyncs.has(task.syncKey)) continue
+      if (!isCurrentPhrase(this.store.getTrack(task.trackId)?.vocalManifest, task.phraseState)) continue
       this.pendingPhraseSyncs.add(task.syncKey)
       this.activeSyncCount += 1
 
-      this.handlePhraseReady({
-        trackId: task.trackId,
-        jobId: task.jobId,
-        phraseIndex: task.phraseState.phraseIndex,
-        inputHash: task.phraseState.inputHash,
-        startMs: task.phraseState.startMs,
-        durationMs: task.phraseState.durationMs,
-      })
+      this.handlePhraseReady(task.phraseState)
         .catch((error) => {
           this.logger?.info?.('HostVocalAssetRegistry phrase sync failed', {
             trackId: task.trackId,
@@ -354,16 +346,34 @@ export class VocalManifestController {
             attempt: task.attempt,
             error: error?.message || String(error),
           })
+          const latestManifest = this.store.getTrack(task.trackId)?.vocalManifest
+          if (!isCurrentPhrase(latestManifest, task.phraseState)) return
+          const latestPhrase = getManifestPhraseState(latestManifest, task.phraseState.phraseIndex)
+          const stillRenderingOnServer = latestManifest?.status !== 'completed'
+            && latestManifest?.status !== 'failed'
+            && latestPhrase?.status !== 'completed'
+            && latestPhrase?.status !== 'available'
+          if (stillRenderingOnServer && (error?.status === 404 || error?.status === 400)) {
+            // 后端仍在合成该短语，保留缓冲等待状态，交由后续 phrase_ready / render_complete 触发下载
+            return
+          }
           if (task.attempt < MAX_PHRASE_SYNC_RETRIES) {
             const delayMs = 600 * (2 ** task.attempt)
             setTimeout(() => {
               const latest = this.store.getTrack(task.trackId)
-              if (latest?.vocalManifest?.jobId !== task.jobId) return
+              if (!isCurrentPhrase(latest?.vocalManifest, task.phraseState)) return
               this._schedulePhraseReadySync(task.trackId, task.jobId, task.phraseState, {
                 highPriority: true,
                 attempt: task.attempt + 1,
               })
             }, delayMs)
+          } else {
+            this.onPhraseFailed?.({
+              trackId: task.trackId,
+              jobId: task.jobId,
+              phraseIndex: task.phraseState.phraseIndex,
+              error,
+            })
           }
         })
         .finally(() => {

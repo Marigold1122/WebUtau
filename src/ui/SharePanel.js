@@ -66,6 +66,8 @@ class SharePanel {
     if (!container || this._root) return
     if (IS_INTERNET_MODE) {
       container.hidden = true
+      const section = container.closest?.('.inspector-section')
+      if (section) section.hidden = true
       return
     }
     this._root = container

@@ -1,7 +1,7 @@
 import { IS_INTERNET_MODE, RENDER_API_BASE_URL, buildRenderApiUrl } from '../../config/serviceEndpoints.js'
 import { getToneRawContext } from '../audio/instruments/toneRuntime.js'
 
-const PHRASE_FETCH_TIMEOUT_MS = 30_000
+const PHRASE_FETCH_TIMEOUT_MS = 90_000
 
 function buildAssetKey(ref = {}) {
   return [
@@ -92,7 +92,7 @@ export class HostVocalAssetRegistry {
         return entry
       })
       .catch((error) => {
-        this.entries.delete(key)
+        if (this.entries.get(key) === entry) this.entries.delete(key)
         throw error
       })
 

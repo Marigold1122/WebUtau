@@ -118,19 +118,31 @@ class LyricEditor {
     return this._enqueueEdit(edits, rollbackSnapshot)
   }
 
-  async _processEdit(edits, rollbackSnapshot, requestVersion) {
-    const jobId = phraseStore.getJobId()
-    if (!jobId) throw new Error('No active job')
+  async _processEdit(edits, rollbackSnapshot, requestVersion, jobId) {
+    if (phraseStore.getJobId() !== jobId) return
+    if (!jobId) throw new Error('没有可编辑的合成任务')
 
     console.log(`${M} → 发送到后端 | jobId=${jobId}, edits=${edits.length}个, body=${JSON.stringify({ edits })}`)
 
     let response
     try {
-      response = await renderApi.editNotes(jobId, edits)
+      for (let attempt = 0; ; attempt++) {
+        if (phraseStore.getJobId() !== jobId) return
+        try {
+          response = await renderApi.editNotes(jobId, edits)
+          break
+        } catch (error) {
+          if (error?.status !== 409 || error.code !== 'job_busy' || attempt >= 3) throw error
+          await new Promise((resolve) => setTimeout(resolve, 150 * (2 ** attempt)))
+        }
+      }
+      if (phraseStore.getJobId() !== jobId) return
       this._assertLyricOnlyResponse(edits, response?.phrases, rollbackSnapshot)
     } catch (error) {
+      if (phraseStore.getJobId() !== jobId) return
       if (requestVersion === this._optimisticVersion) {
         this._restorePhrases(rollbackSnapshot)
+        renderJobManager.restartForEdit(rollbackSnapshot.length)
       }
       console.error(`${M} 编辑失败，已回滚本地状态`, error)
       throw error
@@ -167,7 +179,7 @@ class LyricEditor {
     renderJobManager.restartForEdit(newCount)
 
     if (Array.isArray(phrases) && newCount > 0) {
-      phraseStore.rebuildFromEdit(phrases)
+      phraseStore.rebuildFromEdit(phrases, affectedIndices)
     }
 
     console.log(`${M} 编辑流程结束`)
@@ -182,7 +194,8 @@ class LyricEditor {
 
   _enqueueEdit(edits, rollbackSnapshot) {
     const requestVersion = ++this._optimisticVersion
-    const result = this._editQueue.then(() => this._processEdit(edits, rollbackSnapshot, requestVersion))
+    const jobId = phraseStore.getJobId()
+    const result = this._editQueue.then(() => this._processEdit(edits, rollbackSnapshot, requestVersion, jobId))
     this._editQueue = result.catch(() => {})
     return result
   }

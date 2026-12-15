@@ -183,7 +183,10 @@ export function createRuntimeEventBindings({
 
   return function bindRuntimeEvents(notifyDirty) {
     eventBus.on(EVENTS.PHRASES_REBUILT, handlePhraseRebuilt)
-    eventBus.on(EVENTS.PHRASES_EDITED, notifyDirty)
+    eventBus.on(EVENTS.PHRASES_EDITED, (payload) => {
+      if (payload?.optimistic) return
+      notifyDirty(payload)
+    })
     eventBus.on(EVENTS.TRANSPORT_PLAY, handleTransportStateChange)
     eventBus.on(EVENTS.TRANSPORT_PAUSE, handleTransportStateChange)
     eventBus.on(EVENTS.TRANSPORT_SEEK_UPDATE, handleTransportStateChange)

@@ -397,7 +397,7 @@ body {
   align-items: center;
   gap: var(--gap-sm);
   height: 28px;
-  max-width: 220px;
+  max-width: clamp(110px, calc(50vw - 480px), 220px);
   padding: 0 12px 0 10px;
   margin: 0;
   border: 1px solid var(--border-color);
@@ -514,13 +514,13 @@ body {
    ===================================================== */
 .menubar-meter {
   /* 绝对定位贴在 transport 左缘：transport 自身用 left:50% + translate -50% 居中（≈186px 宽），
-     这里 right: calc(50% + 102px) 让 meter 右边缘卡在 transport 左缘外约 10px 处 */
+     这里 right: calc(50% + 102px) 让 meter 右边缘卡在 transport 左缘外约 10px 处；
+     宽度随 50vw 扣除左侧铭牌+菜单+工程名后的可用空间收缩，避免在 1280px 等视口下压盖工程名 */
   position: absolute;
   top: 50%;
   right: calc(50% + 102px);
   transform: translateY(-50%);
-  /* clamp 确保窄视口下随 vw 收缩，宽视口下不超过 360 */
-  width: clamp(200px, 30vw, 360px);
+  width: clamp(160px, calc(50vw - 440px), 320px);
   height: 32px;
   display: inline-flex;
   align-items: center;
@@ -528,7 +528,7 @@ body {
   pointer-events: none; /* 仅 CLIP 自身 pointer-events:auto，其余穿透 */
 }
 .menubar-meter:empty { display: none; }
-@media (max-width: 800px) {
+@media (max-width: 1120px) {
   .menubar-meter { display: none; }
 }
 .menubar-meter-bezel {
@@ -6057,7 +6057,7 @@ body.inline-popover-active { }
 }
 
 .inspector-content {
-  padding-top: 40px; /* 给左上收起按钮让位 */
+  padding-top: 4px; /* 收起按钮已独立占位，滚动内容不再从按钮下方穿过 */
   /* overflow-y: auto 在父级 width: 280px 下会把另一轴隐式提升为 auto，
      任何超宽子元素都会引入水平滚动条；显式压成 hidden 杜绝右半被截 */
   overflow-x: hidden;
@@ -6071,9 +6071,10 @@ body.inline-popover-active { }
 }
 
 .inspector-collapse-btn {
-  position: absolute;
-  top: 8px;
-  left: 8px;
+  position: relative;
+  flex-shrink: 0;
+  align-self: flex-start;
+  margin: 8px 8px 4px;
   width: 24px;
   height: 24px;
   padding: 0;
@@ -6085,6 +6086,10 @@ body.inline-popover-active { }
   align-items: center;
   justify-content: center;
   z-index: 2;
+}
+.inspector.collapsed .inspector-collapse-btn {
+  align-self: center;
+  margin: 8px auto 0;
 }
 .inspector-collapse-btn:hover { background: var(--hover-bg); }
 .inspector-collapse-btn::before {

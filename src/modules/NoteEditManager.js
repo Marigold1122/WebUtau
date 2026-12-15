@@ -56,12 +56,20 @@ class NoteEditManager {
   applyEdits(edits = []) {
     const normalizedEdits = Array.isArray(edits) ? edits.filter((edit) => edit && typeof edit.action === 'string') : []
     if (normalizedEdits.length === 0) return Promise.resolve({ affectedIndices: [], phrases: [] })
-    const result = this._editQueue.then(() => this._processEdit(normalizedEdits))
+    const jobId = phraseStore.getJobId()
+    const midi = phraseStore.getMidiFile()
+    const checkTrack = () => {
+      if (jobId !== phraseStore.getJobId() || midi !== phraseStore.getMidiFile()) {
+        throw new Error('轨道已切换，已丢弃旧编辑')
+      }
+    }
+    const result = this._editQueue.then(() => this._processEdit(normalizedEdits, checkTrack))
     this._editQueue = result.catch(() => {})
     return result
   }
 
-  async _processEdit(edits) {
+  async _processEdit(edits, checkTrack) {
+    checkTrack()
     const jobId = phraseStore.getJobId()
     if (!jobId) {
       // jobId 为空 = 当前 runtime 还没创建 server-side 渲染任务。常见场景：
@@ -78,6 +86,7 @@ class NoteEditManager {
 
     console.log(`${M} → 提交后端 | jobId=${jobId}, edits=${edits.length}`)
     const response = await renderApi.editNotes(jobId, edits)
+    checkTrack()
     const affectedIndices = Array.isArray(response?.affectedIndices) ? response.affectedIndices : []
     const phrases = Array.isArray(response?.phrases) ? response.phrases : []
     const phraseCount = phrases.length
@@ -89,16 +98,18 @@ class NoteEditManager {
     if (phraseCount > 0) {
       renderCache.clearAbove(phraseCount)
       renderJobManager.restartForEdit(phraseCount)
-      phraseStore.rebuildFromEdit(phrases)
+      phraseStore.rebuildFromEdit(phrases, affectedIndices)
     }
 
     try {
       const pitchData = await renderApi.getPitch(jobId)
+      checkTrack()
       phraseStore.setPitchData(pitchData)
     } catch (error) {
       console.warn(`${M} 获取更新后的音高失败 | ${error?.message || error}`)
     }
 
+    checkTrack()
     console.log(`${M} ← 应用完成 | affected=[${affectedIndices.join(', ')}], phraseCount=${phraseCount}`)
     return {
       affectedIndices,

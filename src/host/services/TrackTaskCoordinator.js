@@ -15,6 +15,7 @@ export class TrackTaskCoordinator {
     const taskId = `task-${++this.taskSeed}`
     this.store.updateTrackJobRef(trackId, {
       taskId,
+      jobId: null,
       kind: 'prediction',
       phase: 'preparing',
       intent,
@@ -95,33 +96,30 @@ export class TrackTaskCoordinator {
     return true
   }
 
-  markTrackEdited(trackId) {
+  markTrackEdited(trackId, jobId = null, options = {}) {
     const track = this.store.getTrack(trackId)
     if (!track) return false
-    const nextRevision = this.store.incrementTrackRevision(trackId)
-    if (nextRevision == null) return false
-
-    if (hasActiveTrackJob(track)) {
-      this.store.updateTrackJobRef(trackId, {
-        revision: nextRevision,
-        error: null,
-      })
+    const hasAffected = Array.isArray(options?.affectedIndices) && options.affectedIndices.length > 0
+    if (jobId) {
+      // 同一任务的增量编辑按短语哈希失效，保留未改动音频的缓存版本。
+      if (track.jobRef?.jobId !== jobId || track.jobRef.revision !== track.revision) return false
+      if (hasAffected || options?.serverAccepted !== false) {
+        this.store.updateTrackJobRef(trackId, { status: 'active', phase: 'rendering', error: null })
+        this.store.updateTrackRenderState(trackId, { status: 'rendering', error: null })
+      }
       return true
     }
-
-    this.store.updateTrackPrepState(trackId, { status: 'idle', progress: 0, error: null })
+    // 导入带音高曲线的 USTX（无后端 jobId）纯本地改词时，保留已有音高准备状态，避免清空 pitchData
+    const preservePreparedPitch = track.prepState?.status === 'ready'
+      && !track.jobRef?.jobId
+      && Array.isArray(track.voiceSnapshot?.pitchData?.pitchCurve)
+      && track.voiceSnapshot.pitchData.pitchCurve.length > 0
+    if (this.store.incrementTrackRevision(trackId) == null) return false
+    if (!preservePreparedPitch) {
+      this.store.updateTrackPrepState(trackId, { status: 'idle', progress: 0, error: null })
+    }
     this.store.updateTrackRenderState(trackId, { status: 'idle', completed: 0, total: 0, error: null })
-    this.store.updateTrackJobRef(trackId, {
-      taskId: null,
-      jobId: null,
-      kind: null,
-      phase: 'idle',
-      intent: null,
-      revision: nextRevision,
-      status: 'idle',
-      startedAt: null,
-      error: null,
-    })
+    this.resetTrackTask(trackId)
     return true
   }
 
@@ -152,9 +150,6 @@ export class TrackTaskCoordinator {
     const track = this.store.getTrack(trackId)
     if (!track) return false
     const jobId = track.jobRef?.jobId
-    if (jobId) {
-      await this.remoteGateway?.cancelJob(jobId)
-    }
     this.store.updateTrackPrepState(trackId, { status: 'idle', progress: 0, error: null })
     this.store.updateTrackRenderState(trackId, { status: 'idle', completed: 0, total: 0, error: null })
     this.store.updateTrackJobRef(trackId, {
@@ -169,6 +164,13 @@ export class TrackTaskCoordinator {
       error: reason,
     })
     this.clearRuntimeTrack(trackId)
+    if (jobId) {
+      try {
+        await this.remoteGateway?.cancelJob(jobId)
+      } catch (error) {
+        console.warn('远端任务取消失败，已解除本地绑定', error)
+      }
+    }
     return true
   }
 
