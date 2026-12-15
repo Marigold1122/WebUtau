@@ -11,7 +11,7 @@ COPY server/WebUtau.ServiceCore/WebUtau.ServiceCore.csproj server/WebUtau.Servic
 COPY server/DiffSingerWorker/DiffSingerWorker.csproj server/DiffSingerWorker/
 
 RUN dotnet restore server/DiffSingerWorker/DiffSingerWorker.csproj \
-    -p:TargetFramework=net10.0 \
+    -p:WebUtauTargetFramework=net10.0 \
     -p:OnnxProvider=${ONNX_PROVIDER}
 
 COPY OpenUtau/ OpenUtau/
@@ -21,7 +21,7 @@ COPY server/DiffSingerWorker/ server/DiffSingerWorker/
 
 RUN dotnet publish server/DiffSingerWorker/DiffSingerWorker.csproj \
     -c Release \
-    -p:TargetFramework=net10.0 \
+    -p:WebUtauTargetFramework=net10.0 \
     -p:OnnxProvider=${ONNX_PROVIDER} \
     -o /app/publish \
     --no-restore

@@ -7,7 +7,7 @@ COPY OpenUtau/OpenUtau.Plugin.Builtin/OpenUtau.Plugin.Builtin.csproj OpenUtau/Op
 COPY server/WebUtau.ServiceCore/WebUtau.ServiceCore.csproj server/WebUtau.ServiceCore/
 COPY server/DiffSingerApi/DiffSingerApi.csproj server/DiffSingerApi/
 
-RUN dotnet restore server/DiffSingerApi/DiffSingerApi.csproj -p:TargetFramework=net10.0
+RUN dotnet restore server/DiffSingerApi/DiffSingerApi.csproj -p:WebUtauTargetFramework=net10.0
 
 COPY OpenUtau/ OpenUtau/
 COPY server/WebUtau.ServiceCore/ server/WebUtau.ServiceCore/
@@ -15,7 +15,7 @@ COPY server/DiffSingerApi/ server/DiffSingerApi/
 
 RUN dotnet publish server/DiffSingerApi/DiffSingerApi.csproj \
     -c Release \
-    -p:TargetFramework=net10.0 \
+    -p:WebUtauTargetFramework=net10.0 \
     -o /app/publish \
     --no-restore
 
