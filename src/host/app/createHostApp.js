@@ -1404,22 +1404,40 @@ export function createHostApp() {
     bindMidiInput(nextDeviceId, { silent })
   }
 
-  async function initMidiInput() {
+  async function initMidiInput({ requestIfPrompt = false } = {}) {
+    if (midiInputState.access) return true
     if (!navigator.requestMIDIAccess) {
       updateMidiInputView(false)
       logger.info('当前环境不支持 Web MIDI')
-      return
+      return false
+    }
+    if (!requestIfPrompt) {
+      let granted = false
+      try {
+        if (navigator.permissions?.query) {
+          const perm = await navigator.permissions.query({ name: 'midi' })
+          granted = perm?.state === 'granted'
+        }
+      } catch {
+        granted = false
+      }
+      if (!granted) {
+        updateMidiInputView(false)
+        return false
+      }
     }
     try {
-      midiInputState.access = await navigator.requestMIDIAccess()
+      midiInputState.access = await navigator.requestMIDIAccess({ sysex: false })
       midiInputState.access.onstatechange = () => refreshMidiDevices({ silent: true })
       refreshMidiDevices({ silent: true })
+      return true
     } catch (error) {
       updateMidiInputView(false)
       logger.warn('MIDI 设备初始化失败', {
         ...extractErrorDetails(error, t('hostStatus.web_midi_init_failed')),
         note: t('hostStatus.web_midi_note'),
       })
+      return false
     }
   }
 
@@ -1466,6 +1484,9 @@ export function createHostApp() {
     if (!isInstrumentEditorTrack(editorTrack)) {
       view.setStatus(t('hostStatus.open_editor_first'))
       return false
+    }
+    if (!midiInputState.access) {
+      await initMidiInput({ requestIfPrompt: true })
     }
     if (!midiInputState.boundInput) {
       view.setStatus(t('hostStatus.connect_midi_first'))
@@ -1774,7 +1795,10 @@ export function createHostApp() {
     }
   }
 
-  function handleMidiInputSelected(deviceId) {
+  async function handleMidiInputSelected(deviceId) {
+    if (!midiInputState.access) {
+      await initMidiInput({ requestIfPrompt: true })
+    }
     bindMidiInput(deviceId, { silent: false })
   }
 
