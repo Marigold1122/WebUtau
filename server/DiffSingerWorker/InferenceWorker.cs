@@ -119,8 +119,10 @@ public sealed class InferenceWorker(ServiceRuntimeOptions options, SynthesisServ
         try {
             var job = engine.Prepare(new(id,"",singer,"ZH","",null),midi,token);
             engine.Render(job,token);
-            if (job.Status != "completed" || new FileInfo(job.OutputPath!).Length <= 44)
-                throw new InvalidOperationException("声库模型预热未生成音频");
+            if (job.Status != "completed" || string.IsNullOrEmpty(job.OutputPath) || !File.Exists(job.OutputPath) || new FileInfo(job.OutputPath).Length <= 44) {
+                var detail = job.Error ?? job.Phrases?.FirstOrDefault(p => !string.IsNullOrEmpty(p.Error))?.Error ?? "无错误详情";
+                throw new InvalidOperationException($"声库模型预热未生成音频 (status={job.Status}, error={detail})");
+            }
         } finally { engine.Forget(id); }
     }
 

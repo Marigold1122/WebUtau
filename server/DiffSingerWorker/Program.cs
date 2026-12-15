@@ -1,8 +1,15 @@
 using DiffSingerApi.Services;
 using DiffSingerWorker;
+using Serilog;
 using WebUtau.ServiceCore;
 
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Information()
+    .WriteTo.Console()
+    .CreateLogger();
+
 var builder = WebApplication.CreateBuilder(args);
+builder.Host.UseSerilog();
 var options = builder.Configuration.GetSection(ServiceRuntimeOptions.SectionName).Get<ServiceRuntimeOptions>() ?? new();
 options.DeploymentMode = "Internet";
 builder.WebHost.UseUrls(options.WorkerAdminBindUrl);
