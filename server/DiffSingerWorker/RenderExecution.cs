@@ -84,8 +84,8 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
         catch (Exception) { cancel.Cancel(); }
     }
 
-    private async Task SaveAsync(InternetJobRecord updated, JobCommandRecord? applied = null) {
-        state = await jobs.SaveAsync(updated,applied) ?? throw new OperationCanceledException("任务已删除或版本已变化");
+    private async Task SaveAsync(InternetJobRecord updated, JobCommandRecord? applied = null, JobDetails? details = null) {
+        state = await jobs.SaveAsync(updated,applied,details: details) ?? throw new OperationCanceledException("任务已删除或版本已变化");
         try { await queue.PublishAsync(state); }
         catch (Exception) { metrics.Increment("event_errors"); }
     }
@@ -122,14 +122,14 @@ internal sealed class RenderExecution(SynthesisService engine, ServiceRuntimeOpt
         var phrases = job.Phrases!.Select(p => new PhraseSnapshot(p.Index,p.StartMs,p.DurationMs,p.Status,
             p.Status == "completed" ? state.Phrases?[p.Index].Key : null)).ToArray();
         var pitch = (OkObjectResult)edits.GetPitch(job.JobId);
-        JsonElement? phonemes = null;
-        try { phonemes = JsonSerializer.SerializeToElement(engine.GetPhonemeTimings(job),Web); }
+        string? phonemes = null;
+        try { phonemes = JsonSerializer.Serialize(engine.GetPhonemeTimings(job),Web); }
         catch (PhonemeTimingReadException) { metrics.Increment("phonemes_unavailable"); }
         await SaveAsync(state with {
             Status = "rendering", Revision = job.Revision, Phrases = phrases, Progress = "正在渲染短语",
-            Pitch = JsonSerializer.SerializeToElement(pitch.Value,Web), Phonemes = phonemes, Pending = null,
+            Pending = null,
             EditResponse = response, PreviousStatus = null, Error = null, OutputKey = null
-        }, pending);
+        }, pending, new JobDetails(JsonSerializer.Serialize(pitch.Value,Web), phonemes));
     }
 
     private JsonElement Apply(JobCommandRecord command,bool replay) {

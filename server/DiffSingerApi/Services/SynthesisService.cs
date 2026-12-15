@@ -1611,57 +1611,44 @@ public partial class SynthesisService : IHostedService {
             EnsureLyricEditPreservesStructure(job, edits, voiceParts, allPhrases, originalPhraseCount, originalLyricsByNote);
         }
 
-        job.AllPhrases = allPhrases;
-        lock (job.RenderLock) {
-            job.Phrases = allPhrases.Select((p, i) => new PhraseJob {
-                Index = i,
-                StartMs = p.positionMs - p.leadingMs,
-                DurationMs = p.durationMs + p.leadingMs,
-                Status = "pending",
-            }).ToList();
-        }
-
-        // 所有 phrase 都需要重新预测和渲染，不复用旧结果以保证随机性
-        var editAffectedIndices = new HashSet<int>(Enumerable.Range(0, allPhrases.Count));
-        var renderAffectedIndices = new HashSet<int>(editAffectedIndices);
-        lock (job.RenderLock) {
-            job.RenderedSet.Clear();
-
+        var previous = job.AllPhrases;
+        var sync = SyncPhonemeTimingPhraseJobs(job, allPhrases);
+        // 每次校验都会重建对象，按音符和音素内容比较，避免时间轴版本号导致全曲失效。
+        var changed = new HashSet<int>(sync.ChangedIndices);
+        if (lyricOnlyEdit && previous?.Count == allPhrases.Count && !sync.StructureChanged) {
             for (int i = 0; i < allPhrases.Count; i++) {
-                var phraseJob = job.Phrases[i];
-                phraseJob.OutputPath = null;
-                phraseJob.Error = null;
-                phraseJob.Status = "pending";
+                var before = previous[i];
+                var after = allPhrases[i];
+                if (before.position != after.position ||
+                    !before.notes.Select(n => (n.position, n.duration, n.tone, n.lyric))
+                        .SequenceEqual(after.notes.Select(n => (n.position, n.duration, n.tone, n.lyric))) ||
+                    !before.phones.Select(p => (p.position, p.hash))
+                        .SequenceEqual(after.phones.Select(p => (p.position, p.hash)))) {
+                    changed.Add(i);
+                }
             }
-
-            job.PriorityPhraseIndex = renderAffectedIndices.Count > 0
-                ? renderAffectedIndices.Min()
-                : -1;
         }
+        job.AllPhrases = allPhrases;
+        var affectedIndices = QueueNoteChanges(job, changed, !lyricOnlyEdit || sync.StructureChanged ||
+            previous?.Count != allPhrases.Count);
         CleanupJobOutputArtifacts(job.JobId, CollectReferencedPhraseOutputPaths(job));
 
-        var affectedIndices = renderAffectedIndices.OrderBy(index => index).ToList();
-        var pitchPredictionIndices = editAffectedIndices.OrderBy(index => index).ToList();
-
-        Log.Information("[edit-notes] {RenderCount} phrases queued for audio rerender: [{RenderIndices}]; {PitchCount} phrases need fresh pitch prediction: [{PitchIndices}]",
-            affectedIndices.Count,
-            string.Join(", ", affectedIndices),
-            pitchPredictionIndices.Count,
-            string.Join(", ", pitchPredictionIndices));
+        Log.Information("改词后重新预测音高并渲染 {Count} 个短语，索引为 [{Indices}]",
+            affectedIndices.Count, string.Join(", ", affectedIndices));
 
         // 对受影响的 phrase 重新音高预测
         var renderer = job.Renderer;
-        if (renderer.SupportsRenderPitch && pitchPredictionIndices.Count > 0) {
+        if (renderer.SupportsRenderPitch && affectedIndices.Count > 0) {
             float minPitD = -1200;
             if (project.expressions.TryGetValue(Ustx.PITD, out var pitdDescriptor))
                 minPitD = pitdDescriptor.min;
 
-            for (int affectedIndex = 0; affectedIndex < pitchPredictionIndices.Count; affectedIndex++) {
-                int idx = pitchPredictionIndices[affectedIndex];
+            for (int affectedIndex = 0; affectedIndex < affectedIndices.Count; affectedIndex++) {
+                int idx = affectedIndices[affectedIndex];
                 try {
                     if (idx >= allPhrases.Count) continue;
                     var phrase = allPhrases[idx];
-                    job.Progress = $"Predicting pitch ({affectedIndex + 1}/{pitchPredictionIndices.Count})...";
+                    job.Progress = $"Predicting pitch ({affectedIndex + 1}/{affectedIndices.Count})...";
 
                     // 跳过 pitches 数组为空的短语（新分割出的短语可能尚未填充）
                     if (phrase.pitches == null || phrase.pitches.Length == 0 ||
@@ -1730,7 +1717,7 @@ public partial class SynthesisService : IHostedService {
         // 更新 pitch curve
         ExtractPitchCurve(job, voiceParts);
         // 只返回真正因编辑而受影响的 indices 给前端（不包含孤儿 phrase）
-        affectedOut = pitchPredictionIndices;
+        affectedOut = affectedIndices;
         TransitionToBackgroundRenderPhase(job, affectedIndices.Count, allPhrases.Count);
         phaseStateResolved = true;
 
@@ -1741,6 +1728,23 @@ public partial class SynthesisService : IHostedService {
             if (!phaseStateResolved) {
                 RestoreInteractivePhaseState(job, previousStatus, previousProgress);
             }
+        }
+    }
+
+    internal static List<int> QueueNoteChanges(SynthesisJob job, IEnumerable<int> changed, bool rebuild) {
+        lock (job.RenderLock) {
+            var count = job.Phrases!.Count;
+            // 相邻短语的起首辅音可能借用上一句的尾部时长；同时纳入此前失败或未产出的短语。
+            var failedOrIncomplete = Enumerable.Range(0, count).Where(i =>
+                string.Equals(job.Phrases[i].Status, "failed", StringComparison.OrdinalIgnoreCase) ||
+                (job.RenderedSet.Contains(i) && !string.Equals(job.Phrases[i].Status, "completed", StringComparison.OrdinalIgnoreCase)));
+            var affected = rebuild ? Enumerable.Range(0, count).ToList() :
+                changed.SelectMany(i => new[] { i - 1, i, i + 1 })
+                    .Concat(failedOrIncomplete)
+                    .Where(i => i >= 0 && i < count).Distinct().Order().ToList();
+            if (rebuild) job.RenderedSet.Clear();
+            QueuePhonemeTimingRerender(job, affected);
+            return affected;
         }
     }
 

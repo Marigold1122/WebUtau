@@ -10,6 +10,8 @@ public record JobCommandRecord(string JobId, long Revision, string CommandType, 
 public record EditOutcome(string Status, JsonElement? Response, string? Error);
 public record PhraseSnapshot(int Index, double StartMs, double DurationMs, string Status, string? Key);
 
+public sealed record JobDetails(string PitchJson, string? PhonemesJson);
+
 public sealed record InternetJobRecord(string JobId, string OwnerId, string SingerId, string? Language,
     string MidiKey, string? InitialNotes) {
     public string Status { get; init; } = "queued";
@@ -19,10 +21,10 @@ public sealed record InternetJobRecord(string JobId, string OwnerId, string Sing
     public long Revision { get; init; }
     public long Version { get; init; }
     public PhraseSnapshot[]? Phrases { get; init; }
-    public JsonElement? Pitch { get; init; }
-    public JsonElement? Phonemes { get; init; }
     public string? OutputKey { get; init; }
     public JobCommandRecord? Pending { get; init; }
+    // 编辑结果可能含整曲音高，已单独保存在命令表。
+    [System.Text.Json.Serialization.JsonIgnore]
     public JsonElement? EditResponse { get; init; }
     public string? EditError { get; init; }
     public string? PreviousStatus { get; init; }
@@ -48,6 +50,14 @@ public sealed class PostgresJobRepository(ServiceRuntimeOptions options) : IAsyn
                 snapshot jsonb NOT NULL, expires_at timestamptz NOT NULL);
             CREATE INDEX IF NOT EXISTS webutau_expiry ON webutau_jobs(expires_at);
             ALTER TABLE webutau_jobs ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+            ALTER TABLE webutau_jobs
+                ADD COLUMN IF NOT EXISTS pitch_json jsonb,
+                ADD COLUMN IF NOT EXISTS phonemes_json jsonb;
+            UPDATE webutau_jobs SET
+                pitch_json=coalesce(NULLIF(snapshot->'Pitch','null'::jsonb),pitch_json),
+                phonemes_json=coalesce(NULLIF(snapshot->'Phonemes','null'::jsonb),phonemes_json),
+                snapshot=snapshot - 'Pitch' - 'Phonemes' - 'EditResponse'
+            WHERE snapshot ? 'Pitch' OR snapshot ? 'Phonemes' OR snapshot ? 'EditResponse';
             CREATE TABLE IF NOT EXISTS webutau_job_commands (
                 job_id text REFERENCES webutau_jobs ON DELETE CASCADE, revision bigint NOT NULL,
                 command_type text NOT NULL, payload_json jsonb NOT NULL);
@@ -100,6 +110,19 @@ public sealed class PostgresJobRepository(ServiceRuntimeOptions options) : IAsyn
         return await cmd.ExecuteScalarAsync() is string json ? JsonSerializer.Deserialize<InternetJobRecord>(json) : null;
     }
 
+    public Task<string?> GetPitchAsync(string id, string owner, CancellationToken ct = default) =>
+        ReadDetailAsync(id, owner, "pitch_json", ct);
+
+    public Task<string?> GetPhonemesAsync(string id, string owner, CancellationToken ct = default) =>
+        ReadDetailAsync(id, owner, "phonemes_json", ct);
+
+    private async Task<string?> ReadDetailAsync(string id, string owner, string column, CancellationToken ct) {
+        await using var cmd = Command($"""
+            SELECT {column}::text FROM webutau_jobs WHERE job_id=$1 AND owner_id=$2 AND expires_at>now()
+            """, id, owner);
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
     public Task<InternetJobRecord?> QueueEditAsync(InternetJobRecord job, JobCommandRecord command) =>
         SaveAsync(job with {
             Pending = command, Status = "queued", PreviousStatus = job.Status, EditResponse = null, EditError = null
@@ -107,17 +130,23 @@ public sealed class PostgresJobRepository(ServiceRuntimeOptions options) : IAsyn
 
     // 先按版本锁住任务行，再更新命令。命令已过期或被其他执行者处理时，整个事务回滚。
     public async Task<InternetJobRecord?> SaveAsync(InternetJobRecord job, JobCommandRecord? command = null,
-        string status = "applied") {
-        var updated = job with { Version = job.Version + 1 };
+        string status = "applied", JobDetails? details = null) {
+        var updated = job with { Version = job.Version + 1, EditResponse = null };
         await using var connection = await source.OpenConnectionAsync();
         await using var tx = command == null ? null : await connection.BeginTransactionAsync();
-        await using var change = new NpgsqlCommand("""
-            UPDATE webutau_jobs SET version=version+1,snapshot=$4::jsonb,expires_at=now()+$5::interval,updated_at=now()
+        // 仅发布新预测时替换正文，与快照共用版本检查和事务。进度更新不触碰正文列。
+        var detailUpdate = details == null ? "" : ",pitch_json=$6::jsonb,phonemes_json=NULLIF($7::jsonb,'null'::jsonb)";
+        await using var change = new NpgsqlCommand($"""
+            UPDATE webutau_jobs SET version=version+1,snapshot=$4::jsonb,expires_at=now()+$5::interval,updated_at=now(){detailUpdate}
             WHERE job_id=$1 AND owner_id=$2 AND version=$3 AND expires_at>now()
             """, connection, tx);
         foreach (var arg in new object[] { job.JobId, job.OwnerId, job.Version, JsonSerializer.Serialize(updated),
             TimeSpan.FromHours(options.JobRetentionHours) })
             change.Parameters.Add(new NpgsqlParameter { Value = arg });
+        if (details != null) {
+            change.Parameters.Add(new NpgsqlParameter { Value = details.PitchJson });
+            change.Parameters.Add(new NpgsqlParameter { Value = details.PhonemesJson ?? "null" });
+        }
         if (await change.ExecuteNonQueryAsync() != 1) return null;
         if (command != null) {
             var insert = status == "pending";

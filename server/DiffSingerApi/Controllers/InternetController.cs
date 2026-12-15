@@ -47,7 +47,7 @@ public sealed class InternetController(InternetSynthesisCoordinator coordinator,
         if (!string.IsNullOrWhiteSpace(noteParamsJson)) {
             try {
                 var notes = JsonSerializer.Deserialize<List<NoteParamsEdit>>(noteParamsJson, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-                if (notes == null || notes.Count > options.MaxEditCommandsPerRequest) return BadRequest(new { error = "too_many_commands" });
+                if (notes == null || OverBudget(options, "initial_notes", notes.Count)) return BadRequest(new { error = "too_many_commands" });
                 noteParamsJson = JsonSerializer.Serialize(notes);
             } catch (JsonException) { return BadRequest(new { error = "invalid_note_params" }); }
         } else noteParamsJson = null;
@@ -83,10 +83,16 @@ public sealed class InternetController(InternetSynthesisCoordinator coordinator,
     }
 
     [HttpGet("jobs/{id}/pitch")]
-    public IActionResult Pitch() => job.Pitch == null ? Conflict(new { error = "pitch_not_ready" }) : Ok(job.Pitch);
+    public async Task<IActionResult> Pitch() {
+        var json = await jobs.GetPitchAsync(job.JobId, Owner, Abort);
+        return json == null ? Conflict(new { error = "pitch_not_ready" }) : Content(json, "application/json");
+    }
 
     [HttpGet("jobs/{id}/phoneme-timings")]
-    public IActionResult Timings() => job.Phonemes == null ? Conflict(new { error = "phonemes_not_ready" }) : Ok(job.Phonemes);
+    public async Task<IActionResult> Timings() {
+        var json = await jobs.GetPhonemesAsync(job.JobId, Owner, Abort);
+        return json == null ? Conflict(new { error = "phonemes_not_ready" }) : Content(json, "application/json");
+    }
 
     [HttpGet("jobs/{id}/download")]
     public Task<IActionResult> Download() => Audio(job.Status == "completed" ? job.OutputKey : null, true);
@@ -112,11 +118,17 @@ public sealed class InternetController(InternetSynthesisCoordinator coordinator,
     [HttpPost("jobs/{id}/phoneme-timings")]
     public Task<IActionResult> TimingEdit(PhonemeTimingEditRequest req) => Edit("phoneme_timing", req, 1);
 
-    internal static bool OverBudget(ServiceRuntimeOptions options, string type, int count) =>
-        count > (type == "pitch" ? options.MaxPitchDeviationPoints : options.MaxEditCommandsPerRequest);
+    internal static bool OverBudget(ServiceRuntimeOptions options, string type, int count, object? request = null) =>
+        count > (type switch {
+            "pitch" => options.MaxPitchDeviationPoints,
+            "initial_notes" => options.MaxNoteCount,
+            "edit_notes" when request is EditNotesRequest { Edits: { Count: > 0 } edits }
+                && edits.All(edit => edit?.Action == "lyric") => options.MaxNoteCount,
+            _ => options.MaxEditCommandsPerRequest
+        });
 
     private async Task<IActionResult> Edit(string type, object req, int count) {
-        if (OverBudget(options, type, count)) return BadRequest(new { error = "too_many_commands" });
+        if (OverBudget(options, type, count, req)) return BadRequest(new { error = "too_many_commands" });
         if (!await redis.HasHealthyWorkerAsync()) return Reject(new("worker_unavailable",options.EstimatedSecondsPerJob));
         var (result, rejection) = await coordinator.EditAsync(job,type,req,Abort);
         if (rejection != null) return Reject(rejection);
